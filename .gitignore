@@ -1,0 +1,20 @@
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+build/
+dist/
+tmp/
+.pytest_cache/
+
+# Local generated executable and private outputs
+assets/trust_certificate
+vendor/wechat_engine/mp_article_batch_downloader
+backups/
+validation/
+research/
+*.zip
+*.log
+.env
+.env.*
+assets/*.app/

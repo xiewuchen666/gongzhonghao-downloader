@@ -1,0 +1,4 @@
+requests>=2.32.0
+beautifulsoup4>=4.12.0
+browser-cookie3>=0.19.1
+customtkinter>=5.2.0
