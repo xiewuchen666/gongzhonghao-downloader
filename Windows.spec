@@ -14,7 +14,7 @@ a = Analysis(
         (str(project / 'vendor/wechat_engine/LICENSE'), 'vendor/wechat_engine'),
         (str(project / 'assets/wechat_downloader.ico'), 'assets'),
     ],
-    hiddenimports=[],
+    hiddenimports=['ui_kit', 'openpyxl', 'et_xmlfile'],
     hookspath=[],
     runtime_hooks=[],
     excludes=[],
