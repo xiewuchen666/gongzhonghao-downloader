@@ -1,4 +1,5 @@
 import json
+import os
 import tempfile
 import threading
 import unittest
@@ -23,11 +24,12 @@ class DesktopTests(unittest.TestCase):
         self.store.merge('MzTest==',[{'url':URL+'&key=PRIVATE','title':'测试文章','published':1}])
 
     def test_public_library_strips_credentials(self):
-        value = (self.root/'library.json').read_text()
+        value = (self.root/'library.json').read_text(encoding='utf-8')
         self.assertNotIn('PRIVATE', value)
         self.assertNotIn('key=', value)
         self.assertEqual(len(self.store.articles()), 1)
-        self.assertEqual((self.root/'library.json').stat().st_mode & 0o777, 0o600)
+        if os.name != 'nt':
+            self.assertEqual((self.root/'library.json').stat().st_mode & 0o777, 0o600)
 
     def test_merge_does_not_lose_download_state(self):
         item=self.store.articles()[0]
@@ -62,8 +64,8 @@ class DesktopTests(unittest.TestCase):
         result=self.store.articles()[0]
         self.assertEqual(result['status'],'done')
         self.assertEqual(set(result['outputs']),{'TXT','Markdown','HTML'})
-        for path in result['outputs'].values():self.assertIn('正文最后一段',Path(path).read_text())
-        self.assertIn('Content-Security-Policy',Path(result['outputs']['HTML']).read_text())
+        for path in result['outputs'].values():self.assertIn('正文最后一段',Path(path).read_text(encoding='utf-8'))
+        self.assertIn('Content-Security-Policy',Path(result['outputs']['HTML']).read_text(encoding='utf-8'))
         self.assertEqual(work.enqueue([result],['TXT']),(0,1))
 
     def test_image_only_txt_failure_preserves_previous_file(self):
@@ -100,8 +102,123 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(set(item['outputs']),{'图片'})
         self.assertFalse(list((self.root/'output').rglob('*.txt')))
         manifest=Path(item['outputs']['图片'])
-        Path(json.loads(manifest.read_text())[0]).unlink()
+        Path(json.loads(manifest.read_text(encoding='utf-8'))[0]).unlink()
         self.assertFalse(self.store.complete(item,['图片']))
+
+    def test_article_stats_and_comments_md_excel_export_in_title_folder(self):
+        from openpyxl import load_workbook
+
+        html = (
+            '<head><meta property="og:image" content="https://mmbiz.qpic.cn/cover/0?wx_fmt=jpeg"></head>'
+            '<h1 id="activity-name">深度好文</h1>'
+            '<span id="js_name">测试号</span><span id="publish_time">2026-11-25</span>'
+            '<div id="js_content"><p>文章正文内容。</p><img src="https://mmbiz.qpic.cn/pic/0?wx_fmt=png"></div>'
+            '<script>var comment_id = "888888";</script>'
+        )
+        client = WechatDownloader()
+        patcher = patch.object(client, 'fetch_article', return_value=html)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        bin_patcher = patch.object(client, 'download_binary', return_value=(b'\xff\xd8\xff\xe0fakejpeg', 'image/jpeg'))
+        bin_patcher.start()
+        self.addCleanup(bin_patcher.stop)
+
+        fake_engine = type('FakeEngine', (), {
+            'authenticate': lambda self, c, biz, url: url,
+            'fetch_article_stats': lambda self, biz, mid, idx, sn, url: {
+                'read_num': 100001, 'old_like_num': 520, 'like_num': 88, 'share_num': 12, 'comment_count': 2
+            },
+            'fetch_article_comments': lambda self, biz, cid, url, mid='', idx='1': {
+                'enabled': True,
+                'total': 2,
+                'comments': [
+                    {
+                        'content_id': 'c1',
+                        'nick_name': '读者甲',
+                        'content': '干货满满',
+                        'create_time': 1700000000,
+                        'like_num': 99,
+                        'is_top': True,
+                        'ip_wording': '北京',
+                        'replies': [
+                            {'content': '感谢认可', 'create_time': 1700000100, 'like_num': 15, 'is_from_author': True, 'nick_name': ''}
+                        ],
+                    }
+                ],
+            },
+        })()
+
+        work = DownloadQueue(self.store, self.root / 'output', engine=fake_engine, client_factory=lambda: client)
+        self.addCleanup(work.close)
+        link_items = self.store.add_urls([URL])
+        self.assertEqual(work.enqueue(link_items, ['TXT', 'Markdown', 'HTML', '留言MD', '留言Excel'], include_stats=True), (1, 0))
+        work.pending.join()
+
+        result = next(x for x in self.store.articles() if x['id'] == link_items[0]['id'])
+        self.assertEqual(result['status'], 'done')
+        folder = Path(result['directory'])
+        # 链接单篇下载直接在保存目录下以文章标题建文件夹，不套公众号名目录，且不生成 .article.json
+        self.assertEqual(folder.name, '深度好文')
+        self.assertEqual(folder.parent.resolve(), (self.root / 'output').resolve())
+        self.assertFalse((folder / '.article.json').exists())
+        self.assertTrue((folder / '封面.jpg').is_file())
+        self.assertTrue((folder / '配图').is_dir())
+        self.assertIn('配图/001.jpg', Path(result['outputs']['Markdown']).read_text(encoding='utf-8'))
+        for fmt in ('TXT', 'Markdown', 'HTML'):
+            text = Path(result['outputs'][fmt]).read_text(encoding='utf-8')
+            self.assertIn('测试号-2026年11月25日', text)
+            if fmt == 'HTML':
+                self.assertIn('链接：<a href=', text)
+            else:
+                self.assertIn('链接：' + URL, text)
+            self.assertIn('阅读 10万+ · 点赞 520 · 在看 88', text)
+        self.assertEqual(Path(result['outputs']['留言MD']).name, '留言.md')
+        self.assertEqual(Path(result['outputs']['留言Excel']).name, '留言.xlsx')
+        md_comments = Path(result['outputs']['留言MD']).read_text(encoding='utf-8')
+        self.assertIn('读者甲', md_comments)
+        self.assertIn('👍 99', md_comments)
+        self.assertIn('作者回复', md_comments)
+        self.assertIn('👍 15', md_comments)
+
+        wb = load_workbook(result['outputs']['留言Excel'])
+        ws = wb.active
+        self.assertEqual(ws.cell(1, 5).value, '点赞数')
+        self.assertEqual(ws.cell(2, 2).value, '是')
+        self.assertEqual(ws.cell(2, 3).value, '读者甲')
+        self.assertEqual(ws.cell(2, 5).value, 99)
+        self.assertEqual(ws.cell(2, 9).value, 15)
+        wb.close()
+
+    def test_engine_passive_cache_serves_stats_and_comments_without_session(self):
+        with tempfile.TemporaryDirectory() as d:
+            engine = WechatEngine(d, d)
+            self.addCleanup(engine.session.close)
+            cached = {
+                'stats': {'read_num': 321, 'old_like_num': 12, 'like_num': 3, 'share_num': 0, 'comment_count': 1},
+                'comment_total': 1,
+                'comments': [{'content_id': 'x1', 'nick_name': '路人', 'content': '不错', 'create_time': 1700000000, 'like_num': 6, 'is_top': False, 'ip_wording': '上海', 'replies': []}],
+            }
+            with patch.object(engine, 'cached_extras', return_value=cached):
+                stats = engine.fetch_article_stats('MzOther==', '1', '1', 'sn1', URL)
+                comments = engine.fetch_article_comments('MzOther==', '777', URL)
+            self.assertEqual(stats['read_num'], 321)
+            self.assertEqual(comments['comments'][0]['like_num'], 6)
+
+    def test_delete_account_removes_store_and_engine_session(self):
+        self.store.set_setting('selected_biz', 'MzTest==')
+        self.store.delete_account('MzTest==', remove_articles=True)
+        self.assertEqual(self.store.accounts(), [])
+        self.assertEqual(self.store.articles('MzTest=='), [])
+        self.assertIsNone(self.store.settings().get('selected_biz'))
+        with tempfile.TemporaryDirectory() as d:
+            engine = WechatEngine(d, d)
+            self.addCleanup(engine.session.close)
+            (engine.data / 'mp.json').write_text(json.dumps({'MzTest==': {'biz': 'MzTest=='}, 'MzKeep==': {'biz': 'MzKeep=='}}), encoding='utf-8')
+            with patch.object(engine, 'call', side_effect=DownloadError('offline')):
+                engine.delete_account('MzTest==')
+            remaining = json.loads((engine.data / 'mp.json').read_text(encoding='utf-8'))
+            self.assertNotIn('MzTest==', remaining)
+            self.assertIn('MzKeep==', remaining)
 
 
 class EngineTests(unittest.TestCase):
@@ -185,10 +302,21 @@ class GuardTests(unittest.TestCase):
     def test_no_snapshot_does_not_change_network(self):
         from connection_guard import recover
         with tempfile.TemporaryDirectory() as d:
-            (Path(d)/'guard-generation').write_text('current')
+            (Path(d)/'guard-generation').write_text('current', encoding='utf-8')
             with patch('connection_guard.subprocess.run') as run:
                 self.assertEqual(recover('/engine','/config',d,'current'),0)
                 run.assert_not_called()
+
+    def test_guard_process_normal_handshake_and_stop(self):
+        with tempfile.TemporaryDirectory() as d:
+            engine = WechatEngine(d, d)
+            self.addCleanup(engine.session.close)
+            (engine.data / 'guard-generation').write_text(engine.generation, encoding='utf-8')
+            engine._start_guard()
+            self.assertIsNotNone(engine.guard_process)
+            engine._stop_guard()
+            self.assertIsNone(engine.guard_process)
+            self.assertIsNone(engine.guard_connection)
 
 
 if __name__=='__main__':unittest.main()

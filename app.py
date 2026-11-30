@@ -1,6 +1,7 @@
 """macOS desktop interface for the WeChat article downloader."""
 import hashlib
 import json
+import os
 import queue
 import subprocess
 import sys
@@ -21,9 +22,16 @@ class App(ArticleExporter):
     def __init__(self, root: ctk.CTk):
         super().__init__(log=self.log)
         self.root = root
-        self.root.title("公众号下载助手 · macOS")
+        self.root.title("公众号下载助手 · macOS" if sys.platform == "darwin" else "公众号下载助手 · Windows")
         self.root.geometry("880x760")
         self.root.minsize(800, 680)
+        if sys.platform == "win32":
+            icon_path = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent)) / "assets" / "wechat_downloader.ico"
+            if icon_path.is_file():
+                try:
+                    self.root.iconbitmap(str(icon_path))
+                except tk.TclError:
+                    pass
 
         self.output_var = tk.StringVar(value=str(Path.home() / "Desktop" / "公众号下载结果"))
         self.downloading = False
@@ -35,8 +43,9 @@ class App(ArticleExporter):
         self._build_ui()
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.root.after(100, self.drain_events)
-        self.root.bind("<Command-Return>", lambda event: self.start_task("pdf"))
-        self.root.bind("<Command-o>", lambda event: self.choose_output_dir())
+        shortcut_mod = "Command" if sys.platform == "darwin" else "Control"
+        self.root.bind(f"<{shortcut_mod}-Return>", lambda event: self.start_task("pdf"))
+        self.root.bind(f"<{shortcut_mod}-o>", lambda event: self.choose_output_dir())
 
     def _build_ui(self):
         # 整体容器，设置内边距
@@ -267,7 +276,13 @@ class App(ArticleExporter):
         path = Path(self.output_var.get()).expanduser()
         try:
             path.mkdir(parents=True, exist_ok=True)
-            subprocess.Popen(["open", str(path.resolve())])
+            resolved = str(path.resolve())
+            if sys.platform == "win32":
+                os.startfile(resolved)
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", resolved])
+            else:
+                subprocess.Popen(["xdg-open", resolved])
         except OSError as exc:
             messagebox.showerror("无法打开目录", str(exc), parent=self.root)
 

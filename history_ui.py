@@ -1,5 +1,6 @@
 """Desktop workflow for account history, isolated from single-link tasks."""
 import json
+import sys
 import threading
 from pathlib import Path
 from tkinter import END, filedialog, messagebox
@@ -8,6 +9,8 @@ import customtkinter as ctk
 
 from account_history import AccountArchive, HistoryClient, capture_cached_session, identify_account, load_history_file, wechat_url
 from downloader import DownloadError, WechatDownloader
+
+UI_FONT = "PingFang SC" if sys.platform == "darwin" else "Microsoft YaHei UI"
 
 
 class HistoryWindow:
@@ -23,7 +26,7 @@ class HistoryWindow:
         self.window.protocol("WM_DELETE_WINDOW", self.close)
         frame = ctk.CTkScrollableFrame(self.window)
         frame.pack(fill="both", expand=True, padx=14, pady=14)
-        ctk.CTkLabel(frame, text="整号内容归档", font=("PingFang SC", 20, "bold")).pack(anchor="w")
+        ctk.CTkLabel(frame, text="整号内容归档", font=(UI_FONT, 20, "bold")).pack(anchor="w")
         ctk.CTkLabel(frame, text="先识别公众号，再获取或导入历史列表，最后下载。文字、贴图按实际解析结果保存。",
                      wraplength=720, justify="left").pack(anchor="w", pady=8)
         ctk.CTkLabel(frame, text="该公众号任意一条内容的链接").pack(anchor="w")

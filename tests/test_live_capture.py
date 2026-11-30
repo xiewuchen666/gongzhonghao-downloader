@@ -7,7 +7,10 @@ from urllib.parse import urlencode
 from unittest.mock import Mock
 
 from live_capture import LocalHistoryCapture
-from research.capture_wechat import restore, snapshot
+try:
+    from research.capture_wechat import restore, snapshot
+except ModuleNotFoundError:
+    restore = snapshot = None
 
 BIZ = "MzA3NzgyNDA0MA=="
 ACCOUNT = {"biz": BIZ, "name": "贩财局", "home_url": "https://mp.weixin.qq.com/mp/profile_ext?" + urlencode({"__biz": BIZ, "action": "home"})}
@@ -38,7 +41,7 @@ class CaptureTests(unittest.TestCase):
         self.assertTrue(self.accept(payload(2, 0), 10))
         self.assertTrue(self.collector.archive.data["history_complete"])
         for path in Path(self.temp.name).rglob("*.json"):
-            self.assertNotIn("FAKE_SECRET", path.read_text())
+            self.assertNotIn("FAKE_SECRET", path.read_text(encoding="utf-8"))
 
     def test_missing_first_or_middle_page_never_marks_complete(self):
         self.accept(payload(3, 0), 20)
@@ -79,9 +82,10 @@ class CaptureTests(unittest.TestCase):
             {"comm_msg_info": {"id": 2, "datetime": 1700000001, "type": 3}, "private": "FAKE_SECRET"}]}}
         self.accept(data)
         self.assertEqual({item["kind"] for item in self.collector.archive.data["items"]}, {"text", "unsupported"})
-        self.assertNotIn("FAKE_SECRET", self.collector.archive.path.read_text())
+        self.assertNotIn("FAKE_SECRET", self.collector.archive.path.read_text(encoding="utf-8"))
 
 
+@unittest.skipIf(snapshot is None, "research/capture_wechat not present in repository")
 class ProxyTests(unittest.TestCase):
     def fake_network(self, old):
         states = copy.deepcopy(old)

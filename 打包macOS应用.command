@@ -9,5 +9,5 @@ bash scripts/build_connection_helper.sh || fail "编译本机连接辅助程序�
 export PYINSTALLER_CONFIG_DIR="$PROJECT_DIR/build/pyinstaller-cache"
 "$PYTHON_BIN" -m PyInstaller --noconfirm --clean --distpath dist --workpath build macOS.spec || fail "打包失败。"
 echo "完成：$PROJECT_DIR/dist/公众号下载助手.app"
-open "$PROJECT_DIR/dist"
+open "$PROJECT_DIR/dist" || true
 if [[ -t 0 ]]; then read -r -p "按回车键关闭窗口…"; fi

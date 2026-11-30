@@ -27,6 +27,7 @@ class PlatformTests(unittest.TestCase):
     def test_login_scopes_cookies_to_official_host(self):
         client=PlatformHistoryClient.from_login({'token':'123','cookies':[{'name':'slave_sid','value':'PRIVATE','domain':'mp.weixin.qq.com'},{'name':'other','value':'NO','domain':'evil.example'}]})
         self.addCleanup(client.session.close)
+        self.assertFalse(client.session.trust_env)
         self.assertEqual([c.name for c in client.session.cookies],['slave_sid'])
 
     def test_login_requires_auth_cookie(self):

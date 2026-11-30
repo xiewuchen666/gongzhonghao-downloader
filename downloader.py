@@ -7,21 +7,42 @@ import re
 import signal
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from urllib.parse import urljoin, urlparse, urlunparse
+from urllib.parse import parse_qs, urljoin, urlparse, urlunparse
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+try:
+    _SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
+except ZoneInfoNotFoundError:
+    _SHANGHAI_TZ = timezone(timedelta(hours=8))
 
 import browser_cookie3
 import requests
 from bs4 import BeautifulSoup
 from wechat_page_data import assigned_string, server_page_data
 
-USER_AGENT = (
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) "
-    "Chrome/136.0.0.0 Safari/537.36"
-)
+if sys.platform == "win32":
+    USER_AGENT = (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/136.0.0.0 Safari/537.36"
+    )
+else:
+    USER_AGENT = (
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/136.0.0.0 Safari/537.36"
+    )
+
+_WINDOWS_RESERVED_NAMES = {
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
 
 
 class DownloadError(Exception):
@@ -48,7 +69,62 @@ def sanitize_filename(name: str, fallback: str = "wechat-article") -> str:
     cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1F]', "_", (name or "").strip())
     cleaned = re.sub(r"\s+", " ", cleaned).strip(" .")
     # macOS limits each path component by bytes; 120 Chinese characters exceed it.
-    return cleaned.encode("utf-8")[:180].decode("utf-8", errors="ignore").rstrip(" .") or fallback
+    cleaned = cleaned.encode("utf-8")[:180].decode("utf-8", errors="ignore").rstrip(" .")
+    if not cleaned or cleaned.upper() in _WINDOWS_RESERVED_NAMES:
+        return fallback
+    return cleaned
+
+
+def format_article_stats(stats: dict | None) -> str:
+    """将文章阅读/点赞/在看/留言等统计数据格式化为单行摘要。"""
+    if not isinstance(stats, dict):
+        return ""
+    parts = []
+    read_num = stats.get("read_num")
+    if isinstance(read_num, int) and read_num >= 0:
+        parts.append(f"阅读 {'10万+' if read_num >= 100001 else read_num}")
+    old_like = stats.get("old_like_num")
+    if isinstance(old_like, int) and old_like >= 0:
+        parts.append(f"点赞 {old_like}")
+    like_num = stats.get("like_num")
+    if isinstance(like_num, int) and like_num >= 0:
+        parts.append(f"在看 {like_num}")
+    share_num = stats.get("share_num")
+    if isinstance(share_num, int) and share_num > 0:
+        parts.append(f"转发 {share_num}")
+    collect_num = stats.get("collect_num")
+    if isinstance(collect_num, int) and collect_num > 0:
+        parts.append(f"收藏 {collect_num}")
+    comment_count = stats.get("comment_count")
+    if isinstance(comment_count, int) and comment_count >= 0:
+        parts.append(f"留言 {comment_count}")
+    return " · ".join(parts)
+
+
+def format_publish_time(raw) -> str:
+    """将时间戳或日期字符串统一格式化为中文样式（如 2025年11月21日 07:20）。"""
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    if text.isdigit():
+        try:
+            ts = int(text)
+            if ts > 10_000_000_000:
+                ts //= 1000
+            if ts > 0:
+                return datetime.fromtimestamp(ts, _SHANGHAI_TZ).strftime("%Y年%m月%d日 %H:%M")
+        except (ValueError, OSError):
+            return text
+    for fmt, out_fmt in (
+        ("%Y-%m-%d %H:%M:%S", "%Y年%m月%d日 %H:%M"),
+        ("%Y-%m-%d %H:%M", "%Y年%m月%d日 %H:%M"),
+        ("%Y-%m-%d", "%Y年%m月%d日"),
+    ):
+        try:
+            return datetime.strptime(text, fmt).strftime(out_fmt)
+        except ValueError:
+            continue
+    return text
 
 
 def ensure_suffix_from_content_type(url: str, content_type: str) -> str:
@@ -105,6 +181,8 @@ def upgrade_wechat_image_url(raw_url: str, article_url: str) -> str:
 class WechatDownloader:
     def __init__(self):
         self.session = requests.Session()
+        # NOTE: 禁用系统代理继承，避免连接微信时请求绕回本机自签名抓包代理（2233）触发 SSL 校验失败。
+        self.session.trust_env = False
         self.session.headers.update(
             {
                 "User-Agent": USER_AGENT,
@@ -229,6 +307,17 @@ class WechatDownloader:
         if not publish_time:
             publish_time = data.get("create_time") or data.get("publish_time") or data.get("format_time") or ""
             publish_time = str(publish_time)
+        if not publish_time:
+            for pattern in (
+                r"""create_time\s*:\s*['"](\d{4}-\d{2}-\d{2}(?:\s+\d{2}:\d{2}(?::\d{2})?)?)['"]""",
+                r"""\bct\s*=\s*['"](\d{9,10})['"]""",
+                r"""create_timestamp\s*:\s*['"]?(\d{9,10})['"]?""",
+                r"""create_time\s*:\s*['"](\d{9,10})['"]""",
+            ):
+                m = re.search(pattern, html_text)
+                if m:
+                    publish_time = m.group(1)
+                    break
 
         styles = []
         for style_tag in soup.find_all("style"):
@@ -285,12 +374,68 @@ class WechatDownloader:
                     if m.startswith(("http://", "https://")):
                         add_image_candidate(m)
 
+        parsed_query = parse_qs(urlparse(article_url).query)
+        biz = (
+            (parsed_query.get("__biz") or [""])[0]
+            or str(data.get("biz") or data.get("__biz") or "")
+            or assigned_string(html_text, "biz")
+            or assigned_string(html_text, "__biz")
+        )
+        mid = (
+            (parsed_query.get("mid") or [""])[0]
+            or str(data.get("mid") or data.get("appmsgid") or "")
+            or assigned_string(html_text, "mid")
+            or assigned_string(html_text, "appmsgid")
+        )
+        idx = (
+            (parsed_query.get("idx") or [""])[0]
+            or str(data.get("idx") or "")
+            or assigned_string(html_text, "idx")
+            or "1"
+        )
+        sn = (
+            (parsed_query.get("sn") or [""])[0]
+            or str(data.get("sn") or "")
+            or assigned_string(html_text, "sn")
+        )
+        comment_id = str(
+            data.get("comment_id")
+            or assigned_string(html_text, "comment_id")
+            or ""
+        ).strip()
+        if comment_id == "0":
+            comment_id = ""
+
+        cover_candidate = ""
+        og_image = soup.find("meta", attrs={"property": "og:image"})
+        if og_image and og_image.get("content"):
+            cover_candidate = og_image["content"].strip()
+        if not cover_candidate:
+            for key in ("msg_cdn_url", "cdn_url_235_1", "cdn_url_1_1", "cdn_url"):
+                val = data.get(key) or assigned_string(html_text, key)
+                if val:
+                    cover_candidate = str(val).strip()
+                    break
+        if not cover_candidate:
+            for key in ("msg_cdn_url", "cdn_url_235_1", "cdn_url_1_1"):
+                m = re.search(rf"""{key}\s*[:=]\s*['"](https?://[^'"]+)['"]""", html_text)
+                if m:
+                    cover_candidate = m.group(1).strip()
+                    break
+        cover_url = upgrade_wechat_image_url(cover_candidate, article_url) if cover_candidate else ""
+
         return {
             "title": title,
             "account_name": account_name,
             "publish_time": publish_time,
             "content_html": str(root),
             "article_url": article_url,
+            "cover_url": cover_url,
+            "biz": biz,
+            "mid": mid,
+            "idx": idx,
+            "sn": sn,
+            "comment_id": comment_id,
             "image_items": image_items,
             "styles": styles,
             "css_links": css_links,
@@ -360,7 +505,7 @@ class ArticleExporter:
                 
         return str(soup)
 
-    def download_article_images(self, downloader: WechatDownloader, article_url: str, article: dict, images_dir: Path) -> dict:
+    def download_article_images(self, downloader: WechatDownloader, article_url: str, article: dict, images_dir: Path, subdir_name: str = "images") -> dict:
         resolved_to_local = {}
         for index, image in enumerate(article["image_items"], start=1):
             image_url = image["resolved_url"]
@@ -373,10 +518,39 @@ class ArticleExporter:
                 filename = f"{index:03d}{suffix}"
                 image_path = images_dir / filename
                 image_path.write_bytes(content)
-                resolved_to_local[image_url] = f"images/{filename}"
+                resolved_to_local[image_url] = f"{subdir_name}/{filename}"
             except Exception as e:
                 self.log(f"图片 {image_url} 下载失败 (已跳过): {e}")
         return resolved_to_local
+
+    def download_cover_image(self, downloader: WechatDownloader, article_url: str, cover_url: str, target_path: Path) -> bool:
+        """下载文章封面图并保存为 JPEG（默认 封面.jpg）。"""
+        if not cover_url:
+            return False
+        try:
+            content, content_type = downloader.download_binary(cover_url, article_url)
+            ctype = (content_type or "").split(";")[0].strip().lower()
+            if not content or not ctype.startswith("image/"):
+                return False
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            temp = target_path.with_suffix(".tmp")
+            if ctype in ("image/jpeg", "image/jpg") or content[:2] == b"\xff\xd8":
+                temp.write_bytes(content)
+            else:
+                # 非 JPEG 格式转为标准 JPEG，保证文件名 封面.jpg 与实际格式一致。
+                try:
+                    import io
+                    from PIL import Image
+
+                    with Image.open(io.BytesIO(content)) as img:
+                        img.convert("RGB").save(temp, format="JPEG", quality=92)
+                except Exception:
+                    temp.write_bytes(content)
+            temp.replace(target_path)
+            return True
+        except Exception as exc:
+            self.log(f"封面图下载失败 (已跳过): {exc}")
+            return False
 
     def build_plain_text(self, article: dict, allow_image_only: bool = False) -> str:
         soup = BeautifulSoup(article["content_html"], "html.parser")
@@ -392,9 +566,15 @@ class ArticleExporter:
             raise DownloadError("没有可导出的正文文字，内容可能仅含图片或音视频。请尝试下载图片或输出 PDF；未保存只有标题和时间的 TXT。")
 
         lines = [article["title"] or "公众号文章"]
-        meta_parts = [part for part in [article.get("account_name"), article.get("publish_time")] if part]
+        meta_parts = [part for part in [article.get("account_name"), format_publish_time(article.get("publish_time"))] if part]
         if meta_parts:
-            lines.append(" | ".join(meta_parts))
+            lines.append("-".join(meta_parts))
+        article_url = str(article.get("article_url") or "").strip()
+        if article_url:
+            lines.append(f"链接：{article_url}")
+        stats_line = format_article_stats(article.get("stats"))
+        if stats_line:
+            lines.append(stats_line)
         if body_text:
             lines.extend(["", body_text])
         return "\n".join(lines) + "\n"
@@ -432,8 +612,13 @@ class ArticleExporter:
     def build_pdf_html(self, article: dict, content_html: str) -> str:
         title = html.escape(article["title"] or "公众号文章")
         account_name = html.escape(article["account_name"] or "")
-        publish_time = html.escape(article["publish_time"] or "")
-        meta_line = " | ".join(part for part in [account_name, publish_time] if part)
+        publish_time = html.escape(format_publish_time(article.get("publish_time")))
+        meta_line = "-".join(part for part in [account_name, publish_time] if part)
+        article_url = str(article.get("article_url") or "").strip()
+        escaped_url = html.escape(article_url, quote=True)
+        link_html = f'\n      <p class="meta link">链接：<a href="{escaped_url}">{escaped_url}</a></p>' if article_url else ""
+        stats_line = format_article_stats(article.get("stats"))
+        stats_html = f'\n      <p class="meta stats">{html.escape(stats_line)}</p>' if stats_line else ""
 
         soup = BeautifulSoup(content_html, "html.parser")
         for tag in soup.select("script, iframe, style"):
@@ -490,10 +675,25 @@ class ArticleExporter:
         font-weight: 700;
       }}
       .meta {{
-        margin: 0 0 22px;
+        margin: 0 0 8px;
         color: #576b95;
         font-size: 14px;
         line-height: 1.6;
+      }}
+      .meta.link {{
+        margin: 0 0 8px;
+        color: #576b95;
+        font-size: 13px;
+        word-break: break-all;
+      }}
+      .meta.link a {{
+        color: #576b95;
+        text-decoration: none;
+      }}
+      .meta.stats {{
+        margin: 0 0 22px;
+        color: #666666;
+        font-size: 13px;
       }}
       p {{
         margin: 0 0 1em;
@@ -557,20 +757,46 @@ class ArticleExporter:
   <body>
     <main>
       <h1>{title}</h1>
-      <p class="meta">{meta_line}</p>
+      <p class="meta">{meta_line}</p>{link_html}{stats_html}
       {clean_content}
     </main>
   </body>
 </html>"""
 
     def find_pdf_browser(self) -> str:
-        # Finder launches apps with a short PATH, so probe .app bundles directly.
+        # Finder launches apps with a short PATH, so probe known install locations directly.
         override = os.environ.get("WECHAT_PDF_BROWSER")
         if override:
             candidate = Path(override).expanduser()
-            if candidate.is_file() and os.access(candidate, os.X_OK):
+            if candidate.is_file() and (sys.platform == "win32" or os.access(candidate, os.X_OK)):
                 return str(candidate)
             raise DownloadError("WECHAT_PDF_BROWSER 必须指向可执行的浏览器文件。")
+        if sys.platform == "win32":
+            roots = [
+                Path(p)
+                for p in (
+                    os.environ.get("ProgramFiles"),
+                    os.environ.get("ProgramFiles(x86)"),
+                    os.environ.get("LocalAppData"),
+                )
+                if p
+            ]
+            relatives = (
+                Path("Google/Chrome/Application/chrome.exe"),
+                Path("Microsoft/Edge/Application/msedge.exe"),
+                Path("Chromium/Application/chrome.exe"),
+                Path("BraveSoftware/Brave-Browser/Application/brave.exe"),
+            )
+            for root in roots:
+                for rel in relatives:
+                    candidate = root / rel
+                    if candidate.is_file():
+                        return str(candidate)
+            for name in ("chrome", "msedge", "chromium", "brave"):
+                candidate = shutil.which(name)
+                if candidate:
+                    return candidate
+            return ""
         bundles = [
             ("Google Chrome.app", "Google Chrome"),
             ("Microsoft Edge.app", "Microsoft Edge"),
@@ -607,7 +833,6 @@ class ArticleExporter:
                 "--no-first-run",
                 "--no-default-browser-check",
                 "--disable-background-networking",
-                "--use-mock-keychain",
                 "--allow-file-access-from-files",
                 f"--user-data-dir={work / 'profile'}",
                 "--virtual-time-budget=5000",
@@ -616,6 +841,8 @@ class ArticleExporter:
                 f"--print-to-pdf={result_path}",
                 html_path.as_uri(),
             ]
+            if sys.platform == "darwin":
+                command.insert(7, "--use-mock-keychain")
             self._run_pdf_browser(command, result_path, work / "browser.log")
             # Atomic replace on the destination filesystem, preserving old files on failure.
             with tempfile.NamedTemporaryFile(dir=pdf_path.parent, suffix=".pdf", delete=False) as staged:
@@ -639,6 +866,37 @@ class ArticleExporter:
 
     @staticmethod
     def _stop_browser(process):
+        if sys.platform == "win32":
+            # Windows 无 os.killpg，优先终止主进程并用 taskkill /T 清理残留渲染子进程。
+            try:
+                process.terminate()
+            except OSError:
+                pass
+            try:
+                process.wait(timeout=3)
+                return True
+            except subprocess.TimeoutExpired:
+                pass
+            if getattr(process, "pid", None):
+                try:
+                    subprocess.run(
+                        ["taskkill", "/F", "/T", "/PID", str(process.pid)],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=5,
+                        creationflags=subprocess.CREATE_NO_WINDOW,
+                    )
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+            try:
+                process.kill()
+            except OSError:
+                pass
+            try:
+                process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                return False
+            return True
         # This is a dedicated process group with a temporary profile.
         # Also stop children if Chrome's main process exited before they did.
         try:
@@ -671,10 +929,17 @@ class ArticleExporter:
         return True
 
     def _run_pdf_browser(self, command: list, result_path: Path, log_path: Path):
-        # Some macOS Chrome builds print successfully, then stall at shutdown.
+        # Some Chrome builds print successfully, then stall at shutdown.
         # Wait for a complete, stable PDF instead of requiring process exit.
+        popen_kwargs = {"stdout": None, "stderr": None}
+        if sys.platform == "win32":
+            popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
+        else:
+            popen_kwargs["start_new_session"] = True
         with log_path.open("wb") as log:
-            process = subprocess.Popen(command, stdout=log, stderr=log, start_new_session=True)
+            popen_kwargs["stdout"] = log
+            popen_kwargs["stderr"] = log
+            process = subprocess.Popen(command, **popen_kwargs)
             deadline = time.monotonic() + 90
             last_size = -1
             try:

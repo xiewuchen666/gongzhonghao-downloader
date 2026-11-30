@@ -72,7 +72,7 @@ var root_cmd = &cobra.Command{
 			fmt.Println(fmt.Sprintf("%s加载配置文件失败 %v", error_prefix, err))
 			os.Exit(0)
 		}
-		need_admin_for_proxy := viper.GetBool("proxy.system") || viper.GetBool("proxy.tun") || buildtags.UsingSunnyNet
+		need_admin_for_proxy := viper.GetBool("proxy.tun") || buildtags.UsingSunnyNet || (viper.GetBool("proxy.system") && !viper.GetBool("proxy.skipInstallRootCert"))
 		is_admin := platform.IsAdmin()
 		if runtime.GOOS == "windows" && need_admin_for_proxy && !is_admin && !cmd.HasParent() {
 			if !platform.RequestAdminPermission() {

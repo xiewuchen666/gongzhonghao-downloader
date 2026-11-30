@@ -14,7 +14,7 @@ a = Analysis(
         (str(project / 'THIRD_PARTY_NOTICES.md'), '.'),
         (str(project / 'vendor/wechat_engine/LICENSE'), 'vendor/wechat_engine'),
     ],
-    hiddenimports=[],
+    hiddenimports=['ui_kit', 'openpyxl', 'et_xmlfile'],
     hookspath=[],
     runtime_hooks=[],
     excludes=[],
@@ -34,8 +34,8 @@ app = BUNDLE(
     bundle_identifier='com.wechatdownloader.macos',
     info_plist={
         'CFBundleDisplayName': '公众号下载助手',
-        'CFBundleShortVersionString': '2.0.0',
-        'CFBundleVersion': '5',
+        'CFBundleShortVersionString': '2.5.0',
+        'CFBundleVersion': '6',
         'NSHighResolutionCapable': True,
     },
 )

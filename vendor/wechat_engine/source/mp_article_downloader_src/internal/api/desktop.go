@@ -275,6 +275,11 @@ func (c *APIClient) setupDesktop() {
 	c.engine.GET("/api/desktop/info", func(ctx *gin.Context) {
 		result.Ok(ctx, gin.H{"app": "mp-archive-desktop", "version": 1, "download_dir": c.cfg.DownloadDir})
 	})
+	c.engine.GET("/api/desktop/article-extras", func(ctx *gin.Context) {
+		result.Ok(ctx, officialaccount.GetCachedArticleExtras(
+			ctx.Query("biz"), ctx.Query("mid"), ctx.Query("idx"), ctx.Query("comment_id"),
+		))
+	})
 	c.engine.GET("/api/desktop/download-summary", func(ctx *gin.Context) {
 		c.taskErrorMu.Lock()
 		taskErrors := make(map[string]string, len(c.taskErrors))

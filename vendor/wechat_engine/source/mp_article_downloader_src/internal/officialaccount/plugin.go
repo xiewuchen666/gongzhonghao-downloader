@@ -43,12 +43,24 @@ func CreateOfficialAccountInterceptorPlugin(cfg *OfficialAccountConfig, files *i
 			if err != nil {
 				return
 			}
-			rememberAuthorID(query.Get("__biz"), query.Get("author_id"))
+			rememberSessionFromRequest(query, ctx.Req().Header.Get("Cookie"))
 		},
 		OnResponse: func(ctx proxy.Context) {
 			resp_content_type := strings.ToLower(ctx.GetResponseHeader("Content-Type"))
 			hostname := ctx.Req().URL.Hostname()
 			pathname := ctx.Req().URL.Path
+			if !cfg.Disabled && hostname == "mp.weixin.qq.com" && (pathname == "/mp/getappmsgext" || pathname == "/mp/appmsg_comment") {
+				if resp_body, err := ctx.GetResponseBody(); err == nil && len(resp_body) > 0 {
+					if query, qerr := url.ParseQuery(ctx.Req().URL.RawQuery); qerr == nil {
+						if pathname == "/mp/getappmsgext" {
+							CaptureAppmsgExtResponse(query, ctx.Req().Header.Get("Referer"), resp_body)
+						} else {
+							CaptureCommentResponse(query, resp_body)
+						}
+					}
+				}
+				return
+			}
 			if !cfg.Disabled && hostname == "mp.weixin.qq.com" && strings.Contains(resp_content_type, "text/html") {
 				fmt.Printf("[mp inject] %s %s\n", hostname, pathname)
 				resp_body, err := ctx.GetResponseBody()

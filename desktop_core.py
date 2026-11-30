@@ -7,15 +7,25 @@ import queue
 import re
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
-from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
+from urllib.parse import parse_qs, urlparse
 
 from bs4 import BeautifulSoup, NavigableString
-from account_history import public_url
-from downloader import ArticleExporter, DownloadError, WechatDownloader, sanitize_filename
+from account_history import SHANGHAI_TZ, public_url
+from downloader import ArticleExporter, DownloadError, WechatDownloader, format_article_stats, format_publish_time, sanitize_filename
 
 FORMATS = ('TXT', 'Markdown', 'HTML', 'PDF')
-EXTENSIONS = {'TXT': '.txt', 'Markdown': '.md', 'HTML': '.html', 'PDF': '.pdf'}
+COMMENT_FORMATS = ('留言MD', '留言Excel')
+ALL_FORMATS = (*FORMATS, '图片', *COMMENT_FORMATS)
+EXTENSIONS = {
+    'TXT': '.txt',
+    'Markdown': '.md',
+    'HTML': '.html',
+    'PDF': '.pdf',
+    '留言MD': '留言.md',
+    '留言Excel': '留言.xlsx',
+}
 
 
 def atomic_json(path, value):
@@ -23,7 +33,8 @@ def atomic_json(path, value):
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_suffix('.tmp')
     with temp.open('w', encoding='utf-8') as stream:
-        os.chmod(temp, 0o600)
+        if os.name != 'nt':
+            os.chmod(temp, 0o600)
         json.dump(value, stream, ensure_ascii=False, indent=2)
     temp.replace(path)
 
@@ -33,7 +44,7 @@ class LibraryStore:
         self.path = Path(path)
         self.lock = threading.RLock()
         try:
-            self.data = json.loads(self.path.read_text())
+            self.data = json.loads(self.path.read_text(encoding='utf-8'))
         except (OSError, ValueError):
             self.data = {'version': 2, 'accounts': {}, 'articles': {}, 'settings': {}}
         for key in ('accounts', 'articles', 'settings'):
@@ -62,12 +73,28 @@ class LibraryStore:
             for account in accounts:
                 biz = account.get('biz', '')
                 if biz:
-                    self.data['accounts'][biz] = {'biz': biz, 'name': account.get('nickname') or account.get('name') or '未命名公众号', 'effective': account.get('is_effective', False)}
+                    self.data['accounts'][biz] = {
+                        'biz': biz,
+                        'name': account.get('nickname') or account.get('name') or '未命名公众号',
+                        'effective': account.get('is_effective', False),
+                    }
             self.save()
 
     def accounts(self):
         with self.lock:
             return sorted((dict(a) for a in self.data['accounts'].values()), key=lambda a: a['name'])
+
+    def delete_account(self, biz, remove_articles=True):
+        """从本地文章库移除公众号及其文章索引（保留磁盘上已下载的文件）。"""
+        with self.lock:
+            self.data['accounts'].pop(biz, None)
+            if remove_articles:
+                self.data['articles'] = {
+                    aid: item for aid, item in self.data['articles'].items() if item.get('biz') != biz
+                }
+            if self.data['settings'].get('selected_biz') == biz:
+                self.data['settings'].pop('selected_biz', None)
+            self.save()
 
     def merge(self, biz, articles):
         with self.lock:
@@ -78,9 +105,15 @@ class LibraryStore:
                     continue
                 identity = hashlib.sha256(url.encode()).hexdigest()[:24]
                 old = self.data['articles'].get(identity, {})
-                self.data['articles'][identity] = dict(old, id=identity, biz=biz, url=url,
+                self.data['articles'][identity] = dict(
+                    old,
+                    id=identity,
+                    biz=biz,
+                    url=url,
                     title=str(source.get('title') or old.get('title') or '公众号文章'),
-                    published=int(source.get('published') or 0), status=old.get('status', 'pending'))
+                    published=int(source.get('published') or 0),
+                    status=old.get('status', 'pending'),
+                )
             self.save()
 
     def add_urls(self, urls):
@@ -97,18 +130,36 @@ class LibraryStore:
             return sorted(items, key=lambda x: x.get('published', 0), reverse=True)
 
     @staticmethod
-    def complete(item, formats):
+    def complete(item, formats, include_stats=False):
         outputs = item.get('outputs') or {}
-        if not formats or not all(fmt in outputs and Path(outputs[fmt]).is_file() and Path(outputs[fmt]).stat().st_size > 0 for fmt in formats):
+        if not formats or not all(
+            fmt in outputs and Path(outputs[fmt]).is_file() and Path(outputs[fmt]).stat().st_size > 0
+            for fmt in formats
+        ):
             return False
-        if any(fmt in formats for fmt in ('Markdown', 'HTML')) and any(not Path(path).is_file() for path in item.get('image_files', [])):
+        if include_stats and not item.get('stats'):
+            return False
+        if any(fmt in formats for fmt in ('Markdown', 'HTML')) and any(
+            not Path(path).is_file() for path in item.get('image_files', [])
+        ):
             return False
         if '图片' in formats:
             try:
-                files = json.loads(Path(outputs['图片']).read_text())
+                files = json.loads(Path(outputs['图片']).read_text(encoding='utf-8'))
                 return bool(files) and all(Path(x).is_file() for x in files)
-            except (OSError, ValueError): return False
+            except (OSError, ValueError):
+                return False
         return True
+
+    def directory_owner(self, directory: Path) -> str | None:
+        """从本地文章库查询某个目录当前归属的文章 ID，无需在文章目录下写隐藏 JSON。"""
+        target = str(Path(directory).resolve()).lower()
+        with self.lock:
+            for item_id, item in self.data['articles'].items():
+                recorded = item.get('directory')
+                if recorded and str(Path(recorded).resolve()).lower() == target:
+                    return item_id
+        return None
 
     def update(self, identity, **fields):
         with self.lock:
@@ -118,6 +169,7 @@ class LibraryStore:
 
 def markdown_document(article, content):
     soup = BeautifulSoup(content, 'html.parser')
+
     def render(node):
         if isinstance(node, NavigableString):
             return str(node)
@@ -127,18 +179,180 @@ def markdown_document(article, content):
         children = ''.join(render(child) for child in node.children)
         if name == 'img':
             return '\n\n![' + str(node.get('alt', '')).replace(']', '') + '](' + str(node.get('src', '')) + ')\n\n'
-        if name == 'br': return '\n'
-        if name in ('strong', 'b'): return '**' + children + '**'
-        if name in ('em', 'i'): return '*' + children + '*'
-        if name == 'a' and node.get('href', '').startswith(('https://', 'http://')): return '[' + children + '](' + node['href'] + ')'
-        if name in ('h1', 'h2', 'h3', 'h4', 'h5', 'h6'): return '\n\n' + '#' * int(name[1]) + ' ' + children + '\n\n'
-        if name == 'li': return '\n- ' + children.strip()
-        if name in ('p', 'section', 'div', 'blockquote', 'ul', 'ol', 'tr'): return '\n\n' + children + '\n\n'
+        if name == 'br':
+            return '\n'
+        if name in ('strong', 'b'):
+            return '**' + children + '**'
+        if name in ('em', 'i'):
+            return '*' + children + '*'
+        if name == 'a' and node.get('href', '').startswith(('https://', 'http://')):
+            return '[' + children + '](' + node['href'] + ')'
+        if name in ('h1', 'h2', 'h3', 'h4', 'h5', 'h6'):
+            return '\n\n' + '#' * int(name[1]) + ' ' + children + '\n\n'
+        if name == 'li':
+            return '\n- ' + children.strip()
+        if name in ('p', 'section', 'div', 'blockquote', 'ul', 'ol', 'tr'):
+            return '\n\n' + children + '\n\n'
         return children
+
     body = re.sub(r'\n[ \t]+', '\n', ''.join(render(n) for n in soup.children))
     body = re.sub(r'\n{3,}', '\n\n', body).strip()
-    meta = ' | '.join(str(article.get(k) or '') for k in ('account_name', 'publish_time')).strip(' |')
-    return '# ' + article['title'] + '\n\n' + meta + '\n\n' + body + '\n'
+    meta_parts = [
+        str(article.get('account_name') or '').strip(),
+        format_publish_time(article.get('publish_time')),
+    ]
+    meta = '-'.join(p for p in meta_parts if p)
+    article_url = str(article.get('article_url') or '').strip()
+    stats_line = format_article_stats(article.get('stats'))
+    header_parts = ['# ' + article['title']]
+    if meta:
+        header_parts.append(meta)
+    if article_url:
+        header_parts.append('链接：' + article_url)
+    if stats_line:
+        header_parts.append(stats_line)
+    header_parts.append(body)
+    return '\n\n'.join(header_parts) + '\n'
+
+
+def _format_comment_time(timestamp: int) -> str:
+    try:
+        ts = int(timestamp or 0)
+        if ts <= 0:
+            return ''
+        return datetime.fromtimestamp(ts, SHANGHAI_TZ).strftime('%Y-%m-%d %H:%M')
+    except (TypeError, ValueError, OSError):
+        return ''
+
+
+def comments_markdown(article: dict, comments_data: dict) -> str:
+    """将精选留言（含点赞数与回复）渲染为独立的 Markdown 文件。"""
+    title = article.get('title') or '公众号文章'
+    meta_parts = [
+        str(article.get('account_name') or '').strip(),
+        format_publish_time(article.get('publish_time')),
+    ]
+    meta = '-'.join(p for p in meta_parts if p)
+    article_url = str(article.get('article_url') or '').strip()
+    comments = comments_data.get('comments') or []
+    enabled = comments_data.get('enabled', True)
+    total = int(comments_data.get('total') or len(comments))
+
+    lines = [f'# {title} - 精选留言']
+    if meta:
+        lines.append(f'\n{meta}')
+    if article_url:
+        lines.append(f'\n链接：{article_url}')
+    if not enabled:
+        lines.append('\n> 该文章未开启留言功能。\n')
+        return '\n'.join(lines)
+    lines.append(f'\n精选留言总数：{total}（已保存 {len(comments)} 条）\n')
+    if not comments:
+        lines.append('> 暂无精选留言。\n')
+        return '\n'.join(lines)
+
+    for index, item in enumerate(comments, start=1):
+        prefix = '【置顶】' if item.get('is_top') else ''
+        nick = item.get('nick_name') or '匿名用户'
+        likes = int(item.get('like_num') or 0)
+        time_str = _format_comment_time(item.get('create_time'))
+        ip = item.get('ip_wording') or ''
+        detail = ' · '.join(p for p in (time_str, ip, f'👍 {likes}') if p)
+        lines.append(f'### {index}. {prefix}{nick}')
+        lines.append(f'*{detail}*\n')
+        lines.append(str(item.get('content') or '').strip())
+        for reply in item.get('replies') or []:
+            rep_author = '作者回复' if reply.get('is_from_author') else (reply.get('nick_name') or '回复')
+            rep_likes = int(reply.get('like_num') or 0)
+            rep_time = _format_comment_time(reply.get('create_time'))
+            rep_meta = ' · '.join(p for p in (rep_time, f'👍 {rep_likes}') if p)
+            rep_text = str(reply.get('content') or '').strip().replace('\n', '\n> ')
+            lines.append(f'\n> **{rep_author}**（{rep_meta}）：{rep_text}')
+        lines.append('\n---\n')
+    return '\n'.join(lines).rstrip() + '\n'
+
+
+def write_comments_excel(target: Path, article: dict, comments_data: dict):
+    """将精选留言（含点赞数、回复及回复点赞数）导出为标准 .xlsx 文件。"""
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Font, PatternFill
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = '精选留言'
+
+    headers = ['序号', '置顶', '留言昵称', '留言内容', '点赞数', '留言时间', 'IP属地', '作者/回复内容', '回复点赞数', '回复时间']
+    ws.append(headers)
+
+    header_font = Font(bold=True, color='1E2923')
+    header_fill = PatternFill(start_color='E4F0DD', end_color='E4F0DD', fill_type='solid')
+    for cell in ws[1]:
+        cell.font = header_font
+        cell.fill = header_fill
+        cell.alignment = Alignment(horizontal='center', vertical='center')
+
+    comments = comments_data.get('comments') or []
+    enabled = comments_data.get('enabled', True)
+    if not comments:
+        note = '该文章未开启留言功能' if not enabled else '暂无精选留言'
+        ws.append(['', '', '', note, '', '', '', '', '', ''])
+    else:
+        for index, item in enumerate(comments, start=1):
+            replies = item.get('replies') or []
+            base_row = [
+                index,
+                '是' if item.get('is_top') else '',
+                item.get('nick_name') or '匿名用户',
+                str(item.get('content') or '').strip(),
+                int(item.get('like_num') or 0),
+                _format_comment_time(item.get('create_time')),
+                item.get('ip_wording') or '',
+            ]
+            if not replies:
+                ws.append(base_row + ['', '', ''])
+            else:
+                for rep_idx, rep in enumerate(replies):
+                    rep_prefix = '[作者] ' if rep.get('is_from_author') else (f"[{rep.get('nick_name')}] " if rep.get('nick_name') else '')
+                    rep_cols = [
+                        rep_prefix + str(rep.get('content') or '').strip(),
+                        int(rep.get('like_num') or 0),
+                        _format_comment_time(rep.get('create_time')),
+                    ]
+                    if rep_idx == 0:
+                        ws.append(base_row + rep_cols)
+                    else:
+                        ws.append([index, '', '', '', '', '', ''] + rep_cols)
+
+    wrap = Alignment(vertical='top', wrap_text=True)
+    for row in ws.iter_rows(min_row=2):
+        for cell in row:
+            cell.alignment = wrap
+
+    widths = [8, 8, 18, 48, 10, 18, 12, 42, 12, 18]
+    for col_idx, width in enumerate(widths, start=1):
+        ws.column_dimensions[ws.cell(row=1, column=col_idx).column_letter].width = width
+    ws.freeze_panes = 'A2'
+
+    temp = target.with_name(target.stem + '.tmp.xlsx')
+    wb.save(temp)
+    temp.replace(target)
+
+
+def _resolve_article_directory(output: Path, account: str | None, title: str, item_id: str, previous_dir: str | None = None, store: LibraryStore | None = None) -> Path:
+    """以文章标题创建独立文件夹；account 为空时（链接单篇下载）直接位于保存目录下。"""
+    parent_dir = output / sanitize_filename(account) if account else output
+    if previous_dir:
+        prev = Path(previous_dir)
+        if prev.is_dir() and prev.parent.resolve() == parent_dir.resolve():
+            return prev
+    clean_title = sanitize_filename(title)
+    candidate = parent_dir / clean_title
+    if candidate.exists():
+        owner = store.directory_owner(candidate) if store else None
+        if owner is not None and owner != item_id:
+            candidate = parent_dir / f'{clean_title}-{item_id[:8]}'
+    candidate.mkdir(parents=True, exist_ok=True)
+    return candidate
 
 
 class DownloadQueue:
@@ -153,28 +367,38 @@ class DownloadQueue:
         self.thread = threading.Thread(target=self._work, daemon=True, name='article-exports')
         self.thread.start()
 
-    def enqueue(self, items, formats):
-        formats = [fmt for fmt in (*FORMATS, '图片') if fmt in formats]
-        if not formats: raise DownloadError('请至少选择一种保存格式。')
+    def enqueue(self, items, formats, include_stats=False):
+        formats = [fmt for fmt in ALL_FORMATS if fmt in formats]
+        if not formats:
+            raise DownloadError('请至少选择一种保存格式。')
         added = skipped = 0
         with self.lock:
             for item in items:
-                if item['id'] in self.active_ids or self.store.complete(item, formats):
+                if item['id'] in self.active_ids or self.store.complete(item, formats, include_stats=include_stats):
                     skipped += 1
                     continue
                 self.active_ids.add(item['id'])
-                self.store.update(item['id'], status='queued', error='', requested_formats=formats)
-                self.pending.put((dict(item), formats, self.output_dir))
+                self.store.update(
+                    item['id'],
+                    status='queued',
+                    error='',
+                    requested_formats=formats,
+                    include_stats=bool(include_stats),
+                )
+                self.pending.put((dict(item), formats, self.output_dir, bool(include_stats)))
                 added += 1
         self.notify()
         return added, skipped
 
     def _work(self):
         while not self.stopped.is_set():
-            try: job = self.pending.get(timeout=.2)
-            except queue.Empty: continue
-            item, formats, output = job
-            while self.paused.is_set() and not self.stopped.wait(.2): pass
+            try:
+                job = self.pending.get(timeout=.2)
+            except queue.Empty:
+                continue
+            item, formats, output, include_stats = job
+            while self.paused.is_set() and not self.stopped.wait(.2):
+                pass
             if self.stopped.is_set():
                 self.store.update(item['id'], status='paused')
                 self.pending.task_done()
@@ -182,7 +406,7 @@ class DownloadQueue:
             self.store.update(item['id'], status='downloading', error='')
             self.notify()
             try:
-                changes = self.export(item, formats, output)
+                changes = self.export(item, formats, output, include_stats=include_stats)
                 self.store.update(item['id'], status='done', error='', **changes)
                 self.log('已保存：' + changes['title'])
             except Exception as exc:
@@ -191,31 +415,78 @@ class DownloadQueue:
                 self.store.update(item['id'], status='failed', error=reason)
                 self.log('下载失败：' + item['title'] + ' · ' + reason)
             finally:
-                with self.lock: self.active_ids.discard(item['id'])
+                with self.lock:
+                    self.active_ids.discard(item['id'])
                 self.pending.task_done()
                 self.notify()
             self.stopped.wait(1)
 
-    def export(self, item, formats, output):
+    def export(self, item, formats, output, include_stats=False):
         client = self.client_factory()
         exporter = ArticleExporter(log=lambda message: None)
         try:
             url = item['url']
-            if self.engine:
-                url = self.engine.authenticate(client, item.get('biz'), url)
+            raw_biz = item.get('biz') or ''
+            if raw_biz == 'links':
+                raw_biz = (parse_qs(urlparse(url).query).get('__biz') or [''])[0]
+            if self.engine and raw_biz:
+                url = self.engine.authenticate(client, raw_biz, url)
             article = client.parse_article(item['url'], client.fetch_article(url))
-            if article.get('unsupported_media'):
+            if not article.get('publish_time') and item.get('published'):
+                article['publish_time'] = format_publish_time(item['published'])
+            if article.get('title') and item.get('title') != article['title']:
+                item['title'] = article['title']
+                self.store.update(item['id'], title=article['title'])
+            real_biz = raw_biz or article.get('biz') or ''
+
+            want_comments = any(fmt in formats for fmt in COMMENT_FORMATS)
+            want_body = any(fmt in formats for fmt in (*FORMATS, '图片'))
+            if want_body and article.get('unsupported_media'):
                 raise DownloadError('这篇包含暂未支持的音视频内容，未计作完整下载。')
-            account = next((a['name'] for a in self.store.accounts() if a['biz'] == item.get('biz')), article.get('account_name') or '链接下载')
-            directory = output / sanitize_filename(account) / (sanitize_filename(article['title']) + '-' + item['id'][:8])
-            directory.mkdir(parents=True, exist_ok=True)
+
+            stats = None
+            if include_stats:
+                if not self.engine:
+                    raise DownloadError('当前未连接微信引擎，无法获取文章阅读/点赞数据。')
+                stats = self.engine.fetch_article_stats(
+                    real_biz,
+                    article.get('mid', ''),
+                    article.get('idx', '1'),
+                    article.get('sn', ''),
+                    item['url'],
+                )
+                article['stats'] = stats
+
+            comments_data = None
+            if want_comments:
+                if not self.engine:
+                    raise DownloadError('当前未连接微信引擎，无法下载文章留言。')
+                comments_data = self.engine.fetch_article_comments(
+                    real_biz,
+                    article.get('comment_id', ''),
+                    item['url'],
+                    mid=article.get('mid', ''),
+                    idx=article.get('idx', '1'),
+                )
+                if stats is not None and not stats.get('comment_count') and comments_data.get('total'):
+                    stats['comment_count'] = int(comments_data['total'])
+
+            is_link_download = (item.get('biz') == 'links')
+            account = None if is_link_download else next(
+                (a['name'] for a in self.store.accounts() if a['biz'] == real_biz),
+                article.get('account_name') or '链接下载',
+            )
+            directory = _resolve_article_directory(output, account, article['title'], item['id'], item.get('directory'), store=self.store)
             outputs = dict(item.get('outputs') or {})
+            if article.get('cover_url'):
+                exporter.download_cover_image(client, item['url'], article['cover_url'], directory / '封面.jpg')
             need_assets = any(fmt in formats for fmt in ('Markdown', 'HTML', 'PDF', '图片'))
             content = article['content_html']
-            if need_assets:
-                images = directory / 'images'
+            localized = {}
+            if need_assets and article['image_items']:
+                images = directory / '配图'
                 images.mkdir(exist_ok=True)
-                localized = exporter.download_article_images(client, item['url'], article, images)
+                localized = exporter.download_article_images(client, item['url'], article, images, subdir_name='配图')
                 if len(localized) != len(article['image_items']):
                     raise DownloadError('部分图片未能保存，请重试；本篇未计作完整下载。')
                 content = exporter.replace_html_image_sources(item['url'], content, localized)
@@ -228,13 +499,26 @@ class DownloadQueue:
                     atomic_json(manifest, [str(directory / file) for file in localized.values()])
                     outputs[fmt] = str(manifest)
                     continue
-                target = directory / (basename + EXTENSIONS[fmt])
-                if fmt == 'PDF':
+                target = directory / (EXTENSIONS[fmt] if fmt in COMMENT_FORMATS else basename + EXTENSIONS[fmt])
+                if fmt == '留言MD':
+                    result = comments_markdown(article, comments_data)
+                    temp = target.with_suffix(target.suffix + '.tmp')
+                    temp.write_text(result, encoding='utf-8')
+                    temp.replace(target)
+                elif fmt == '留言Excel':
+                    write_comments_excel(target, article, comments_data)
+                elif fmt == 'PDF':
                     absolute = exporter.make_html_image_sources_absolute(content, directory)
-                    exporter.export_pdf_from_html(exporter.build_pdf_html(dict(article, css_links=[], styles=[]), absolute), target)
+                    exporter.export_pdf_from_html(
+                        exporter.build_pdf_html(dict(article, css_links=[], styles=[]), absolute),
+                        target,
+                    )
                 else:
                     if fmt == 'TXT':
-                        result = exporter.build_plain_text(article, allow_image_only=len(formats) > 1 and need_assets).replace('正文.html', 'HTML 文件')
+                        result = exporter.build_plain_text(
+                            article,
+                            allow_image_only=len(formats) > 1 and need_assets,
+                        ).replace('正文.html', 'HTML 文件').replace('images 文件夹', '配图 文件夹')
                     elif fmt == 'Markdown':
                         result = markdown_document(article, content)
                     else:
@@ -245,16 +529,29 @@ class DownloadQueue:
                     temp.write_text(result, encoding='utf-8')
                     temp.replace(target)
                 outputs[fmt] = str(target)
-            changes = {'title': article['title'], 'outputs': outputs, 'formats': sorted(outputs), 'directory': str(directory)}
+            changes = {
+                'title': article['title'],
+                'outputs': outputs,
+                'formats': sorted(outputs),
+                'directory': str(directory),
+            }
+            if stats is not None:
+                changes['stats'] = stats
+            if comments_data is not None:
+                changes['comment_count'] = len(comments_data.get('comments') or [])
             if need_assets:
-                changes.update(image_count=len(article['image_items']), image_files=[str(directory / file) for file in localized.values()])
+                changes.update(
+                    image_count=len(article['image_items']),
+                    image_files=[str(directory / file) for file in localized.values()],
+                )
             return changes
         finally:
             client.session.close()
 
     @property
     def busy(self):
-        with self.lock: return bool(self.active_ids)
+        with self.lock:
+            return bool(self.active_ids)
 
     def close(self):
         self.stopped.set()

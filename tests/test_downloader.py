@@ -1,4 +1,5 @@
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -28,6 +29,9 @@ class ExportTests(unittest.TestCase):
         self.article = self.downloader.parse_article(ARTICLE_URL, ARTICLE_HTML)
         self.addCleanup(self.downloader.session.close)
 
+    def test_session_ignores_system_proxy(self):
+        self.assertFalse(self.downloader.session.trust_env)
+
     def test_parse_deduplicates_and_upgrades_images(self):
         self.assertEqual(self.article["title"], "中文测试文章")
         self.assertEqual(len(self.article["image_items"]), 1)
@@ -36,7 +40,8 @@ class ExportTests(unittest.TestCase):
     def test_text_preserves_body_without_duplicating_title_or_scripts(self):
         text = self.exporter.build_plain_text(self.article)
         self.assertEqual(text.count("中文测试文章"), 1)
-        self.assertIn("测试公众号 | 2026年10月7日", text)
+        self.assertIn("测试公众号-2026年10月7日", text)
+        self.assertIn(f"链接：{ARTICLE_URL}", text)
         self.assertIn("第一段：普通文字。", text)
         self.assertNotIn("should_not_export", text)
 
@@ -129,6 +134,7 @@ class ExportTests(unittest.TestCase):
         name = sanitize_filename("长标题" * 100)
         self.assertLessEqual(len(name.encode("utf-8")), 180)
         self.assertNotIn("/", sanitize_filename("测试/标题"))
+        self.assertEqual(sanitize_filename("CON"), "wechat-article")
 
     def test_failed_pdf_preserves_previous_file(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -166,7 +172,8 @@ class ExportTests(unittest.TestCase):
     def test_complete_pdf_saved_when_process_group_signal_denied(self):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / 'export.pdf'
-            with patch.object(self.exporter, 'find_pdf_browser', return_value='/fake/chrome'), patch('downloader.subprocess.Popen') as spawn, patch('downloader.os.killpg', side_effect=PermissionError('denied')):
+            killpg_ctx = patch('downloader.os.killpg', side_effect=PermissionError('denied')) if hasattr(os, 'killpg') else patch('downloader.subprocess.run')
+            with patch.object(self.exporter, 'find_pdf_browser', return_value='/fake/chrome'), patch('downloader.subprocess.Popen') as spawn, killpg_ctx:
                 process = spawn.return_value
                 process.poll.return_value = None
                 def launch(command, **kwargs):

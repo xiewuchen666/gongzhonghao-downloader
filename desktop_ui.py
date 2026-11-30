@@ -1,682 +1,2346 @@
-"""Version 2 desktop workspace: library, link exports, downloads and settings."""
-import json
+"""Version 2.5 桌面工作台：纸感浅色视觉精修（文章库、链接下载、下载中心与设置）。"""
+from __future__ import annotations
+
+import logging
 import os
 import queue
+import re
 import subprocess
+import sys
 import threading
 import time
 import tkinter as tk
 from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox
+from typing import Any, Callable, Optional
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import customtkinter as ctk
 
 from desktop_core import DownloadQueue, FORMATS, LibraryStore
-from downloader import DownloadError, extract_article_urls
+from downloader import DownloadError, format_article_stats
+from ui_kit import (
+    BANNER_TEXT,
+    BG,
+    DANGER,
+    DANGER_HOVER,
+    DANGER_SOFT,
+    FONT,
+    GREEN,
+    GREEN_BORDER,
+    GREEN_DISABLED,
+    GREEN_HOVER,
+    GREEN_SOFT,
+    INK,
+    IS_MAC,
+    IS_WINDOWS,
+    LINE,
+    LINE_SUBTLE,
+    MONO_FONT,
+    MUTED,
+    PALE,
+    REFRESH_KEY,
+    SIDE,
+    SIDE_ACTIVE,
+    SIDE_HOVER,
+    SIDE_LINE,
+    SIDE_MUTED,
+    SIDE_TEXT,
+    SURFACE_HOVER,
+    SURFACE_SELECTED,
+    SURFACE_SUBTLE,
+    WHITE,
+    IconFactory,
+    ToastManager,
+    center_modal,
+    safe_grab_modal,
+    show_confirm_modal,
+    show_text_modal,
+    style_window_titlebar,
+)
 from wechat_engine import WechatEngine, resource_dir
 
-BG = '#F6F5F1'
-WHITE = '#FFFFFF'
-SIDE = '#142E26'
-SIDE_ACTIVE = '#27563F'
-GREEN = '#157442'
-GREEN_HOVER = '#105F35'
-INK = '#1E2923'
-MUTED = '#778079'
-LINE = '#E4E7E0'
-PALE = '#EAF2E6'
-FONT = 'PingFang SC'
-STATUS = {'pending': '待下载', 'queued': '排队中', 'downloading': '下载中', 'done': '已下载', 'failed': '失败', 'paused': '已暂停', 'missing': '文件缺失'}
+LOGGER = logging.getLogger(__name__)
+
+STATUS = {
+    'pending': '待下载',
+    'queued': '排队中',
+    'downloading': '下载中',
+    'done': '已下载',
+    'failed': '失败',
+    'paused': '已暂停',
+    'missing': '文件缺失',
+}
+
+FORMAT_SHORT_NAMES = {
+    'TXT': 'TXT',
+    'Markdown': 'MD',
+    'HTML': 'HTML',
+    'PDF': 'PDF',
+    '图片': '图片',
+    '留言MD': '留言MD',
+    '留言Excel': '留言Excel',
+}
+
+
+def default_data_dir() -> Path:
+    """按操作系统返回本机应用数据目录。"""
+    if IS_MAC:
+        return Path.home() / 'Library/Application Support/WechatDownloader'
+    if IS_WINDOWS:
+        base = os.environ.get('LOCALAPPDATA') or str(Path.home() / 'AppData/Local')
+        return Path(base) / 'WechatDownloader'
+    return Path.home() / '.local/share/WechatDownloader'
+
+
+def open_local_path(path: str | Path) -> None:
+    """使用系统默认文件管理器打开目录或文件。"""
+    resolved = str(Path(path).resolve())
+    if IS_WINDOWS:
+        os.startfile(resolved)
+    elif IS_MAC:
+        subprocess.Popen(['open', resolved])
+    else:
+        subprocess.Popen(['xdg-open', resolved])
+
+
+def _is_descendant(widget: Optional[tk.Misc], ancestor: tk.Misc) -> bool:
+    """判断 widget 是否为 ancestor 本身或其后代控件，用于防止 Hover 闪烁。"""
+    cur = widget
+    while cur is not None:
+        if cur == ancestor:
+            return True
+        cur = getattr(cur, 'master', None)
+    return False
+
+
+def _truncate_by_pixels(text: str, max_px: int) -> str:
+    """按近似显示宽度（中文约 14px，ASCII 约 8px）动态省略过长标题。"""
+    if max_px <= 80:
+        return text[:18] + ('…' if len(text) > 18 else '')
+    used = 0
+    for idx, ch in enumerate(text):
+        char_w = 14 if ord(ch) > 127 else 8
+        if used + char_w > max_px - 16:
+            return text[:idx].rstrip() + '…'
+        used += char_w
+    return text
+
+
+def _build_page_tokens(current: int, total: int) -> list[int | str]:
+    """生成紧凑数字页码序列（例如 [1, 2, 3, '…', 12]）。"""
+    if total <= 5:
+        return list(range(1, total + 1))
+    if current <= 3:
+        return [1, 2, 3, '…', total]
+    if current >= total - 2:
+        return [1, '…', total - 2, total - 1, total]
+    return [1, '…', current - 1, current, current + 1, '…', total]
 
 
 class DesktopApp:
-    def __init__(self, root, data_dir=None, engine_factory=WechatEngine):
+    """公众号下载助手 2.5 桌面主窗口。"""
+
+    def __init__(self, root: ctk.CTk, data_dir: str | Path | None = None, engine_factory: Any = WechatEngine) -> None:
         self.root = root
         self.root.title('公众号下载助手')
-        self.root.geometry('1400x920')
-        self.root.minsize(1120, 740)
+        self.root.resizable(True, True)
+        try:
+            scale = float(ctk.ScalingTracker.get_window_scaling(self.root) or 1.0)
+        except (AttributeError, TypeError, ValueError, tk.TclError):
+            scale = 1.0
+        logical_w = max(680, int(self.root.winfo_screenwidth() / scale))
+        logical_h = max(540, int(self.root.winfo_screenheight() / scale))
+        min_w = min(840, max(620, logical_w - 80))
+        min_h = min(580, max(480, logical_h - 100))
+        init_w = min(1240, max(min_w, int(logical_w * 0.88)))
+        init_h = min(840, max(min_h, int(logical_h * 0.82)))
+        self.root.geometry(f'{init_w}x{init_h}')
+        self.root.minsize(min_w, min_h)
         self.root.configure(fg_color=BG)
+        style_window_titlebar(self.root)
+
         self.closed = False
         self.closing = False
-        self.events = queue.Queue()
-        self.data_dir = Path(data_dir or Path.home() / 'Library/Application Support/WechatDownloader')
+        self.events: queue.Queue[Callable[[], None]] = queue.Queue()
+        self.data_dir = Path(data_dir) if data_dir else default_data_dir()
+        if IS_WINDOWS:
+            icon_path = resource_dir() / 'assets/wechat_downloader.ico'
+            if icon_path.is_file():
+                try:
+                    self.root.iconbitmap(str(icon_path))
+                except tk.TclError:
+                    pass
+
+        self.icons = IconFactory()
         self.store = LibraryStore(self.data_dir / 'library.json')
         settings = self.store.settings()
         self.output_dir = Path(settings.get('output_dir') or Path.home() / 'Desktop/公众号下载结果')
-        self.selected_biz = None
+
+        self.selected_biz: Optional[str] = None
         self.view = 'library'
-        self.selected_ids = set()
+        self.selected_ids: set[str] = set()
         self.status_filter = 'all'
         self.page = 1
         self.page_size = 12
-        self.account_signature = None
-        self.table_signature = None
-        self.scan_state = {}
-        self.scan_states = {}
+        self.account_signature: Any = None
+        self.table_signature: Any = None
+        self.download_signature: Any = None
+        self.scan_state: dict[str, Any] = {}
+        self.scan_states: dict[str, dict[str, Any]] = {}
         self.operation_busy = False
         self.refresh_busy = False
-        self.messages = []
+        self.deleted_biz_until: dict[str, float] = {}
+        self.messages: list[str] = []
+        self.log_expanded = False
+        self.extras_popover: Optional[ctk.CTkFrame] = None
+        self._resize_after_id: Optional[str] = None
+        self._last_table_width = 0
+
         self.engine = engine_factory(self.data_dir, self.output_dir, notify=self.changed, log=self.log)
         self.exports = DownloadQueue(self.store, self.output_dir, notify=self.changed, log=self.log, engine=self.engine)
-        self.format_vars = {fmt: tk.BooleanVar(value=fmt in settings.get('formats', ['TXT', 'Markdown', 'HTML'])) for fmt in FORMATS}
+        self.format_vars = {
+            fmt: tk.BooleanVar(value=fmt in settings.get('formats', ['TXT', 'Markdown', 'HTML']))
+            for fmt in FORMATS
+        }
+        self.include_stats_var = tk.BooleanVar(value=bool(settings.get('include_stats', False)))
+        self.include_comments_var = tk.BooleanVar(value=bool(settings.get('include_comments', False)))
+        self.comment_format_var = tk.StringVar(value=settings.get('comment_format', 'Markdown'))
+
+        # 格式胶囊与附加项按钮引用（文章库 & 链接下载同步刷新）
+        self.format_chip_buttons: dict[str, list[ctk.CTkButton]] = {fmt: [] for fmt in FORMATS}
+        self.extras_trigger_buttons: list[ctk.CTkButton] = []
+
         self._build()
+        self.toast = ToastManager(self.main)
+
         self.root.protocol('WM_DELETE_WINDOW', self.close)
-        self.root.tk.createcommand('tk::mac::Quit', self.close)
-        self.root.bind('<Command-a>', self.select_all_shortcut)
-        self.root.bind('<Command-o>', lambda e: self.choose_directory())
+        if IS_MAC:
+            self.root.tk.createcommand('tk::mac::Quit', self.close)
+        shortcut_mod = 'Command' if IS_MAC else 'Control'
+        self.root.bind(f'<{shortcut_mod}-a>', self.select_all_shortcut)
+        self.root.bind(f'<{shortcut_mod}-o>', lambda _: self.choose_directory())
+        self.root.bind('<Button-1>', self._handle_global_click, add='+')
+
         self.root.after(70, self._drain)
         self.root.after(300, self._refresh)
         self.show_view('library')
         self.run(self.engine.start)
 
-    def label(self, parent, text='', size=13, color=INK, bold=False, **kwargs):
-        return ctk.CTkLabel(parent, text=text, font=(FONT, size, 'bold' if bold else 'normal'), text_color=color, **kwargs)
+    def label(self, parent: tk.Misc, text: str = '', size: int = 13, color: str = INK, bold: bool = False, **kwargs: Any) -> ctk.CTkLabel:
+        """创建统一字体的文本标签。"""
+        return ctk.CTkLabel(
+            parent,
+            text=text,
+            font=(FONT, size, 'bold' if bold else 'normal'),
+            text_color=color,
+            **kwargs,
+        )
 
-    def button(self, parent, text, command, primary=False, width=100, height=36, **kwargs):
-        return ctk.CTkButton(parent, text=text, command=command, font=(FONT, 13), height=height,
-            width=width, corner_radius=8, fg_color=GREEN if primary else WHITE,
-            hover_color=GREEN_HOVER if primary else '#EDF0EA', text_color='white' if primary else INK,
-            border_width=0 if primary else 1, border_color=LINE, **kwargs)
+    def button(
+        self,
+        parent: tk.Misc,
+        text: str,
+        command: Callable[[], None],
+        primary: bool = False,
+        soft: bool = False,
+        width: int = 100,
+        height: int = 36,
+        icon_name: Optional[str] = None,
+        icon_size: int = 15,
+        **kwargs: Any,
+    ) -> ctk.CTkButton:
+        """创建统一风格的按钮（支持主色 / 柔绿次主色 / 白底描边三种变体）。"""
+        if primary:
+            fg, hover, tc, bw, bc = GREEN, GREEN_HOVER, 'white', 0, GREEN
+            icon_color = '#FFFFFF'
+        elif soft:
+            fg, hover, tc, bw, bc = GREEN_SOFT, '#D8ECD6', GREEN, 1, GREEN_BORDER
+            icon_color = GREEN
+        else:
+            fg, hover, tc, bw, bc = WHITE, SURFACE_HOVER, INK, 1, LINE
+            icon_color = INK
 
-    def _build(self):
+        image = self.icons.get(icon_name, icon_color, icon_size) if icon_name else None
+        display_text = f' {text}' if (image and text) else text
+        return ctk.CTkButton(
+            parent,
+            text=display_text,
+            image=image,
+            compound='left',
+            command=command,
+            font=(FONT, 13, 'bold' if primary else 'normal'),
+            height=height,
+            width=width,
+            corner_radius=8,
+            fg_color=fg,
+            hover_color=hover,
+            text_color=tc,
+            border_width=bw,
+            border_color=bc,
+            **kwargs,
+        )
+
+    def _build(self) -> None:
         self.root.grid_columnconfigure(1, weight=1)
         self.root.grid_rowconfigure(0, weight=1)
-        side = ctk.CTkFrame(self.root, width=222, corner_radius=0, fg_color=SIDE)
+
+        # ====== 左侧深森绿导航栏 ======
+        side = ctk.CTkFrame(self.root, width=232, corner_radius=0, fg_color=SIDE)
         side.grid(row=0, column=0, sticky='nsew')
         side.grid_propagate(False)
-        self.label(side, '▣  公众号下载助手', size=20, color='white', bold=True).pack(anchor='w', padx=23, pady=(32, 28))
-        self.nav_buttons = {}
-        for key, title in [('library','▤   文章库'), ('links','↗   链接下载'), ('downloads','↓   下载中心')]:
-            button = ctk.CTkButton(side, text=title, anchor='w', command=lambda k=key:self.show_view(k),
-                height=44, fg_color='transparent', hover_color=SIDE_ACTIVE, text_color='#F2F5F1', corner_radius=8, font=(FONT, 15))
-            button.pack(fill='x', padx=15, pady=3)
-            self.nav_buttons[key] = button
-        ctk.CTkFrame(side, height=1, fg_color='#385044').pack(fill='x', padx=24, pady=22)
+
+        # Windows 原生标题栏已展示应用图标与名称，侧栏顶部改为克制的分组标题，避免上下重复
+        self.label(side, '工作台', size=12, color=SIDE_MUTED).pack(anchor='w', padx=20, pady=(20, 8))
+
+        self.nav_rows: dict[str, ctk.CTkFrame] = {}
+        self.nav_buttons: dict[str, ctk.CTkButton] = {}
+        for key, title, icon_name in [
+            ('library', '文章库', 'library'),
+            ('links', '链接下载', 'link'),
+            ('downloads', '下载中心', 'download'),
+        ]:
+            nav_row = ctk.CTkFrame(side, fg_color='transparent', corner_radius=8, height=42)
+            nav_row.pack(fill='x', padx=14, pady=3)
+            nav_row.pack_propagate(False)
+
+            nav_btn = ctk.CTkButton(
+                nav_row,
+                text=f'  {title}',
+                image=self.icons.get(icon_name, SIDE_TEXT, 16),
+                compound='left',
+                anchor='w',
+                command=lambda k=key: self.show_view(k),
+                height=40,
+                fg_color='transparent',
+                hover_color=SIDE_HOVER,
+                text_color=SIDE_TEXT,
+                corner_radius=8,
+                font=(FONT, 14),
+            )
+            nav_btn.pack(side='left', fill='both', expand=True)
+            self.nav_rows[key] = nav_row
+            self.nav_buttons[key] = nav_btn
+
+            if key == 'downloads':
+                self.downloads_badge = ctk.CTkLabel(
+                    nav_row,
+                    text='',
+                    font=(FONT, 11, 'bold'),
+                    text_color='white',
+                    fg_color=GREEN,
+                    corner_radius=10,
+                    width=22,
+                    height=20,
+                )
+
+        ctk.CTkFrame(side, height=1, fg_color=SIDE_LINE).pack(fill='x', padx=20, pady=18)
+
         account_heading = ctk.CTkFrame(side, fg_color='transparent')
-        account_heading.pack(fill='x', padx=24)
-        self.label(account_heading, '我的公众号', size=12, color='#BAC9BE').pack(side='left')
-        ctk.CTkButton(account_heading, text='＋', width=22, height=26, fg_color='transparent', hover_color=SIDE_ACTIVE,
-            font=(FONT,20), command=self.connection_guide).pack(side='right')
-        self.account_box = ctk.CTkScrollableFrame(side, fg_color='transparent', scrollbar_button_color=SIDE_ACTIVE)
-        self.account_box.pack(fill='both', expand=True, padx=9, pady=12)
-        ctk.CTkFrame(side, height=1, fg_color='#385044').pack(fill='x', padx=24, pady=(8,14))
-        self.nav_buttons['settings'] = ctk.CTkButton(side, text='⚙   设置', anchor='w', height=40,
-            fg_color='transparent', hover_color=SIDE_ACTIVE, font=(FONT,15), command=lambda:self.show_view('settings'))
-        self.nav_buttons['settings'].pack(fill='x', padx=15)
-        self.label(side, '本地保存 · 随时阅读', size=11, color='#A9BCAD').pack(pady=(10,22))
+        account_heading.pack(fill='x', padx=20)
+        self.label(account_heading, '我的公众号', size=12, color=SIDE_MUTED).pack(side='left')
+        ctk.CTkButton(
+            account_heading,
+            text='',
+            image=self.icons.get('plus', SIDE_MUTED, 15),
+            width=26,
+            height=26,
+            corner_radius=6,
+            fg_color='transparent',
+            hover_color=SIDE_HOVER,
+            command=self.connection_guide,
+        ).pack(side='right')
+
+        # 先固定底部设置入口，再放可伸缩公众号列表，避免窗口压矮时遮盖“设置”。
+        self.label(side, '本地保存 · 随时阅读', size=11, color=SIDE_MUTED).pack(side='bottom', pady=(8, 16))
+        settings_row = ctk.CTkFrame(side, fg_color='transparent', corner_radius=8, height=40)
+        settings_row.pack(side='bottom', fill='x', padx=14)
+        settings_row.pack_propagate(False)
+        self.nav_rows['settings'] = settings_row
+        self.nav_buttons['settings'] = ctk.CTkButton(
+            settings_row,
+            text='  设置',
+            image=self.icons.get('settings', SIDE_TEXT, 16),
+            compound='left',
+            anchor='w',
+            height=38,
+            fg_color='transparent',
+            hover_color=SIDE_HOVER,
+            text_color=SIDE_TEXT,
+            corner_radius=8,
+            font=(FONT, 14),
+            command=lambda: self.show_view('settings'),
+        )
+        self.nav_buttons['settings'].pack(fill='both', expand=True)
+        ctk.CTkFrame(side, height=1, fg_color=SIDE_LINE).pack(side='bottom', fill='x', padx=20, pady=(10, 10))
+
+        self.account_box = ctk.CTkScrollableFrame(
+            side,
+            height=60,
+            fg_color='transparent',
+            scrollbar_button_color='#244839',
+            scrollbar_button_hover_color=SIDE_ACTIVE,
+        )
+        self.account_box.pack(fill='both', expand=True, padx=10, pady=10)
+
+        # ====== 右侧暖米白工作区 ======
         self.main = ctk.CTkFrame(self.root, corner_radius=0, fg_color=BG)
         self.main.grid(row=0, column=1, sticky='nsew')
-        top = ctk.CTkFrame(self.main, height=62, corner_radius=0, fg_color=BG)
+        self.main.grid_propagate(False)
+
+        top = ctk.CTkFrame(self.main, height=58, corner_radius=0, fg_color=BG)
         top.pack(fill='x')
+        top.pack_propagate(False)
         self.breadcrumb = self.label(top, '文章库', size=13, color=MUTED)
-        self.breadcrumb.pack(side='left', padx=30, pady=18)
-        self.connect_btn = self.button(top, '连接微信', self.toggle_connection, width=100)
-        self.connect_btn.pack(side='right', padx=(10,28), pady=13)
-        self.connection_badge = self.label(top, '●  准备中', size=12, color=MUTED, fg_color='#EDEFE9', corner_radius=7, width=116, height=30)
-        self.connection_badge.pack(side='right')
+        self.breadcrumb.pack(side='left', padx=28, pady=16)
+
+        self.connect_btn = self.button(top, '连接微信', self.toggle_connection, width=96, height=32)
+        self.connect_btn.pack(side='right', padx=(10, 28), pady=13)
+
+        # 圆润胶囊连接状态徽标
+        self.connection_pill = ctk.CTkFrame(top, fg_color='#EAECE6', corner_radius=15, height=30)
+        self.connection_pill.pack(side='right', pady=14)
+        self.connection_dot = ctk.CTkFrame(self.connection_pill, width=8, height=8, corner_radius=4, fg_color=MUTED)
+        self.connection_dot.pack(side='left', padx=(12, 7), pady=11)
+        self.connection_badge = self.label(self.connection_pill, '准备中', size=12, color=MUTED)
+        self.connection_badge.pack(side='left', padx=(0, 12), pady=4)
+
         ctk.CTkFrame(self.main, height=1, fg_color=LINE).pack(fill='x')
+
+        # 先固定页脚路径栏，再放主内容区，保证缩放时页脚不被裁切。
+        footer = ctk.CTkFrame(self.main, fg_color='transparent', height=28)
+        footer.pack(side='bottom', fill='x', padx=28, pady=(0, 8))
+        self.footer_path = self.label(footer, '保存位置：' + str(self.output_dir), size=11, color=MUTED)
+        self.footer_path.pack(side='left')
+        self.label(footer, '2.5 · 纸感本机文章库', size=11, color=MUTED).pack(side='right')
+
         self.content = ctk.CTkFrame(self.main, fg_color='transparent')
-        self.content.pack(fill='both', expand=True, padx=28, pady=(22,12))
-        self.pages = {key:ctk.CTkFrame(self.content, fg_color='transparent') for key in ('library','links','downloads','settings')}
+        self.content.pack(fill='both', expand=True, padx=28, pady=(16, 8))
+        self.pages = {
+            key: ctk.CTkFrame(self.content, fg_color='transparent')
+            for key in ('library', 'links', 'downloads', 'settings')
+        }
         self._build_library(self.pages['library'])
         self._build_links(self.pages['links'])
         self._build_downloads(self.pages['downloads'])
         self._build_settings(self.pages['settings'])
-        footer = ctk.CTkFrame(self.main, fg_color='transparent', height=28)
-        footer.pack(fill='x', padx=28, pady=(0,12))
-        self.footer_path = self.label(footer, '保存位置：' + str(self.output_dir), size=11, color=MUTED)
-        self.footer_path.pack(side='left')
-        self.label(footer, '2.0 · 本机文章库', size=11, color=MUTED).pack(side='right')
 
-    def _build_library(self, parent):
+    def _build_library(self, parent: ctk.CTkFrame) -> None:
         heading = ctk.CTkFrame(parent, fg_color='transparent')
         heading.pack(fill='x')
-        self.library_title = self.label(heading, '公众号文章库', size=28, bold=True)
+        self.library_title = self.label(heading, '公众号文章库', size=26, bold=True)
         self.library_title.pack(side='left')
-        self.button(heading, '打开保存目录', self.open_directory, width=130).pack(side='right')
-        self.library_subtitle = self.label(parent, '连接微信，打开一篇文章，即可开始整理这个公众号的历史内容。', color=MUTED, size=13)
-        self.library_subtitle.pack(anchor='w', pady=(5,20))
-        stats = ctk.CTkFrame(parent, fg_color='transparent')
-        stats.pack(fill='x')
-        self.stat_buttons = {}
-        for key,title in [('all','全部文章'),('done','已下载'),('pending','待下载'),('failed','失败')]:
-            button = ctk.CTkButton(stats, text=title+'  0', width=125, height=35, fg_color='transparent',
-                text_color=GREEN if key=='all' else MUTED, hover_color='#ECF0E8', font=(FONT,13,'bold' if key=='all' else 'normal'),
-                command=lambda k=key:self.filter_status(k))
-            button.pack(side='left', padx=(0,8))
-            self.stat_buttons[key] = button
-        ctk.CTkFrame(parent, height=1, fg_color=LINE).pack(fill='x', pady=(5,15))
-        hint = ctk.CTkFrame(parent, fg_color=PALE, corner_radius=8)
-        hint.pack(fill='x', pady=(0,16))
-        self.hint = self.label(hint, 'ⓘ  先连接微信，再打开目标公众号文章；未出现时可按 ⌘R 刷新。', size=12, color='#44634B', anchor='w')
-        self.hint.pack(side='left', padx=14, pady=10)
-        self.button(hint, '查看指引', self.connection_guide, width=86, height=28).pack(side='right', padx=10, pady=6)
+        self.button(heading, '打开保存目录', self.open_directory, width=136, height=34, icon_name='folder').pack(side='right')
+
+        self.library_subtitle = self.label(
+            parent,
+            '连接微信，打开一篇文章，即可开始整理这个公众号的历史内容。',
+            color=MUTED,
+            size=12,
+        )
+        self.library_subtitle.pack(anchor='w', pady=(4, 14))
+
+        # 状态筛选 Tab（带数字小徽标 + 底部 2px 绿色激活条；width=10 避免 CTkFrame 默认 200px 撑宽）
+        stats_bar = ctk.CTkFrame(parent, fg_color='transparent', height=36)
+        stats_bar.pack(fill='x')
+        self.stat_tabs: dict[str, dict[str, Any]] = {}
+        for key, title in [('all', '全部文章'), ('done', '已下载'), ('pending', '待下载'), ('failed', '失败')]:
+            tab = ctk.CTkFrame(stats_bar, fg_color='transparent', width=10, cursor='hand2')
+            tab.pack(side='left', padx=(0, 16))
+
+            inner = ctk.CTkFrame(tab, fg_color='transparent', width=10)
+            inner.pack(padx=2, pady=(2, 7))
+            text_lbl = self.label(inner, title, size=13, color=GREEN if key == 'all' else MUTED, bold=(key == 'all'))
+            text_lbl.pack(side='left')
+            count_lbl = ctk.CTkLabel(
+                inner,
+                text='0',
+                font=(FONT, 11, 'bold' if key == 'all' else 'normal'),
+                text_color=GREEN if key == 'all' else MUTED,
+                fg_color=GREEN_SOFT if key == 'all' else SURFACE_SUBTLE,
+                corner_radius=9,
+                height=20,
+                padx=7,
+            )
+            count_lbl.pack(side='left', padx=(6, 0))
+            indicator = ctk.CTkFrame(tab, width=10, height=2, corner_radius=1, fg_color=GREEN if key == 'all' else 'transparent')
+            indicator.pack(fill='x')
+
+            for widget in (tab, inner, text_lbl, count_lbl):
+                widget.bind('<Button-1>', lambda _, k=key: self.filter_status(k))
+            self.stat_tabs[key] = {'text': text_lbl, 'count': count_lbl, 'indicator': indicator}
+
+        ctk.CTkFrame(parent, height=1, fg_color=LINE).pack(fill='x', pady=(0, 12))
+
+        # 温和提示条
+        hint = ctk.CTkFrame(parent, fg_color=PALE, corner_radius=9)
+        hint.pack(fill='x', pady=(0, 12))
+        ctk.CTkLabel(hint, text='', image=self.icons.get('info', BANNER_TEXT, 15)).pack(side='left', padx=(14, 6), pady=8)
+        self.hint = self.label(
+            hint,
+            f'先连接微信，再打开目标公众号文章；未出现时可按 {REFRESH_KEY} 刷新。',
+            size=12,
+            color=BANNER_TEXT,
+            anchor='w',
+        )
+        self.hint.pack(side='left', fill='x', expand=True, pady=8)
+        ctk.CTkButton(
+            hint,
+            text='查看指引 ›',
+            command=self.connection_guide,
+            width=82,
+            height=26,
+            corner_radius=6,
+            fg_color='transparent',
+            hover_color='#DCEAD9',
+            text_color=GREEN,
+            font=(FONT, 12, 'bold'),
+        ).pack(side='right', padx=(8, 10), pady=5)
+
+        # 搜索与读取工具栏
         toolbar = ctk.CTkFrame(parent, fg_color='transparent')
-        toolbar.pack(fill='x', pady=(0,12))
+        toolbar.pack(fill='x', pady=(0, 10))
         self.search = tk.StringVar()
-        self.search.trace_add('write', lambda *args:self._search_changed())
-        self.search_entry = ctk.CTkEntry(toolbar, placeholder_text='搜索标题或关键词', height=37,
-            fg_color=WHITE, border_color=LINE, font=(FONT,13))
-        self.search_entry.pack(side='left', fill='x', expand=True, padx=(0,16))
-        self.search_entry.bind('<KeyRelease>', lambda event:self.search.set(self.search_entry.get()))
-        self.scope = ctk.CTkOptionMenu(toolbar, values=['全部历史','最近30篇','自定义日期'], width=125, height=37,
-            fg_color=WHITE, text_color=INK, button_color=WHITE, button_hover_color='#EDF0EA', dropdown_fg_color=WHITE,
-            dropdown_text_color=INK, font=(FONT,12), command=self.scope_changed)
-        self.scope.pack(side='left', padx=(0,10))
-        self.read_btn = self.button(toolbar, '读取文章', self.read_articles, width=100, height=37)
-        self.read_btn.pack(side='left', padx=(0,10))
-        self.pause_scan_btn = self.button(toolbar, '暂停', self.pause_scan, width=65, height=37)
-        self.button(toolbar, '下载全部', lambda:self.download_articles(all_items=True), width=100, height=37).pack(side='left')
+        self.search.trace_add('write', lambda *_: self._search_changed())
+
+        # 内嵌放大镜图标的精修搜索框
+        search_box = ctk.CTkFrame(toolbar, fg_color=WHITE, corner_radius=8, border_width=1, border_color=LINE, height=36)
+        search_box.pack(side='left', fill='x', expand=True, padx=(0, 12))
+        search_box.pack_propagate(False)
+        ctk.CTkLabel(search_box, text='', image=self.icons.get('search', MUTED, 15)).pack(side='left', padx=(11, 4))
+        self.search_entry = ctk.CTkEntry(
+            search_box,
+            placeholder_text='搜索标题或关键词',
+            height=30,
+            fg_color=WHITE,
+            border_width=0,
+            text_color=INK,
+            placeholder_text_color='#99A39C',
+            font=(FONT, 13),
+        )
+        self.search_entry.pack(side='left', fill='both', expand=True, pady=2)
+        self.search_entry.bind('<KeyRelease>', lambda _: self.search.set(self.search_entry.get()))
+        self.search_entry.bind('<<Paste>>', lambda _: self.root.after_idle(lambda: self.search.set(self.search_entry.get())))
+        self.search_clear_btn = ctk.CTkButton(
+            search_box,
+            text='',
+            image=self.icons.get('close', MUTED, 12),
+            width=24,
+            height=24,
+            corner_radius=12,
+            fg_color='transparent',
+            hover_color=SURFACE_HOVER,
+            command=self._clear_search,
+        )
+
+        self.scope = ctk.CTkOptionMenu(
+            toolbar,
+            values=['全部历史', '最近30篇', '自定义日期'],
+            width=122,
+            height=36,
+            corner_radius=8,
+            fg_color=WHITE,
+            text_color=INK,
+            button_color=WHITE,
+            button_hover_color=SURFACE_HOVER,
+            dropdown_fg_color=WHITE,
+            dropdown_hover_color=SURFACE_HOVER,
+            dropdown_text_color=INK,
+            font=(FONT, 12),
+            command=self.scope_changed,
+        )
+        self.scope.pack(side='left', padx=(0, 10))
+
+        self.read_btn = self.button(toolbar, '读取文章', self.read_articles, width=108, height=36, icon_name='refresh', icon_size=14)
+        self.read_btn.pack(side='left', padx=(0, 10))
+        self.pause_scan_btn = self.button(toolbar, '暂停', self.pause_scan, width=76, height=36, icon_name='pause', icon_size=13)
+        # 智能二态主按钮：未勾选文章时为“下载全部”，勾选后自动切换为“下载选中 (N)”
+        self.download_btn = self.button(
+            toolbar,
+            '下载全部',
+            self._handle_primary_download,
+            soft=True,
+            width=116,
+            height=36,
+            icon_name='download',
+            icon_size=14,
+        )
+        self.download_btn.pack(side='left')
+
         self.dates = ctk.CTkFrame(parent, fg_color='transparent')
-        self.after_date = ctk.CTkEntry(self.dates, width=140, placeholder_text='开始日期 YYYY-MM-DD')
-        self.after_date.pack(side='left', padx=(0,10))
-        self.before_date = ctk.CTkEntry(self.dates, width=140, placeholder_text='结束日期 YYYY-MM-DD')
+        self.after_date = ctk.CTkEntry(
+            self.dates,
+            width=142,
+            height=32,
+            fg_color=WHITE,
+            border_color=LINE,
+            placeholder_text='开始日期 YYYY-MM-DD',
+            font=(FONT, 12),
+        )
+        self.after_date.pack(side='left', padx=(0, 8))
+        self.label(self.dates, '至', size=12, color=MUTED).pack(side='left', padx=(0, 8))
+        self.before_date = ctk.CTkEntry(
+            self.dates,
+            width=142,
+            height=32,
+            fg_color=WHITE,
+            border_color=LINE,
+            placeholder_text='结束日期 YYYY-MM-DD',
+            font=(FONT, 12),
+        )
         self.before_date.pack(side='left')
+
         self.scan_label = self.label(parent, '', color=MUTED, size=11)
-        self.scan_label.pack(anchor='w', pady=(0,7))
-        self.table = ctk.CTkFrame(parent, fg_color=WHITE, corner_radius=10, border_width=1, border_color=LINE)
+        self.scan_label.pack(anchor='w', pady=(0, 4))
+
+        # ====== 底部单行导出配置栏（纯粹保留保存格式胶囊与附加项，与链接下载页风格统一） ======
+        actions = ctk.CTkFrame(parent, fg_color=WHITE, corner_radius=11, border_width=1, border_color=LINE)
+        actions.pack(side='bottom', fill='x', pady=(10, 0))
+        actions_row = ctk.CTkFrame(actions, fg_color='transparent')
+        actions_row.pack(fill='x', padx=14, pady=9)
+
+        self.label(actions_row, '保存格式', size=12, color=MUTED).pack(side='left', padx=(2, 10))
+
+        for fmt in FORMATS:
+            chip = self._create_format_chip(actions_row, fmt)
+            chip.pack(side='left', padx=(0, 6))
+
+        extras_btn = ctk.CTkButton(
+            actions_row,
+            text='',
+            image=self.icons.get('sliders', INK, 13),
+            compound='left',
+            command=lambda: None,
+            height=28,
+            width=10,
+            corner_radius=14,
+            fg_color=SURFACE_SUBTLE,
+            hover_color=SURFACE_HOVER,
+            text_color=INK,
+            border_width=1,
+            border_color=LINE,
+            font=(FONT, 12),
+        )
+        extras_btn.configure(command=lambda b=extras_btn: self._toggle_extras_popover(b))
+        extras_btn.pack(side='left', padx=(4, 0))
+        self.extras_trigger_buttons.append(extras_btn)
+
+        # ====== 文章列表卡片 ======
+        self.table = ctk.CTkFrame(parent, fg_color=WHITE, corner_radius=11, border_width=1, border_color=LINE)
         self.table.pack(fill='both', expand=True)
-        header = ctk.CTkFrame(self.table, fg_color='#F8F9F6', corner_radius=0, height=42)
-        header.pack(fill='x', padx=(1,20), pady=(1,0))
+        self.table.bind('<Configure>', self._on_table_resize)
+
+        # 外层全宽浅灰底 + 内层右侧预留滚动条宽度补偿，保证表头与列表数据列像素级对齐
+        header_wrap = ctk.CTkFrame(self.table, fg_color=SURFACE_SUBTLE, corner_radius=0, height=40)
+        header_wrap.pack(fill='x', padx=1, pady=(1, 0))
+        header = ctk.CTkFrame(header_wrap, fg_color=SURFACE_SUBTLE, corner_radius=0, height=40)
+        header.pack(fill='x', padx=(0, 16))
         self._columns(header)
         self.select_all_var = tk.BooleanVar()
-        ctk.CTkCheckBox(header, text='', variable=self.select_all_var, width=25, checkbox_width=17, checkbox_height=17,
-            fg_color=GREEN, border_color='#AAB3AA', command=self.select_page).grid(row=0,column=0,padx=(14,7),pady=12)
-        for col,title in [(1,'文章标题'),(2,'发布时间'),(3,'状态'),(4,'')]:
-            self.label(header,title,size=12,color=MUTED,anchor='w').grid(row=0,column=col,sticky='w',padx=6)
-        self.rows = ctk.CTkScrollableFrame(self.table, fg_color=WHITE, corner_radius=0, scrollbar_button_color='#C6CEC3')
-        self.rows.pack(fill='both', expand=True, padx=1)
-        pager = ctk.CTkFrame(self.table, fg_color=WHITE, height=40)
-        pager.pack(fill='x', padx=14, pady=8)
-        self.total_label = self.label(pager,'共 0 篇',size=11,color=MUTED)
+        ctk.CTkCheckBox(
+            header,
+            text='',
+            variable=self.select_all_var,
+            width=24,
+            checkbox_width=17,
+            checkbox_height=17,
+            corner_radius=4,
+            fg_color=GREEN,
+            hover_color=GREEN_HOVER,
+            border_color='#AEB7AE',
+            command=self.select_page,
+        ).grid(row=0, column=0, padx=(14, 6), pady=11)
+        for col, title in [(1, '文章标题'), (2, '发布时间'), (3, '状态'), (4, '操作')]:
+            self.label(header, title, size=12, color=MUTED, anchor='w').grid(row=0, column=col, sticky='w', padx=6)
+        ctk.CTkFrame(self.table, height=1, fg_color=LINE).pack(fill='x', padx=1)
+
+        # 分页栏先钉在表格底部，再放滚动行区，防止压矮时遮挡翻页按钮。
+        pager_wrap = ctk.CTkFrame(self.table, fg_color=WHITE, height=42)
+        pager_wrap.pack(side='bottom', fill='x', padx=1, pady=(0, 1))
+        ctk.CTkFrame(pager_wrap, height=1, fg_color=LINE_SUBTLE).pack(fill='x')
+        pager = ctk.CTkFrame(pager_wrap, fg_color=WHITE)
+        pager.pack(fill='x', padx=14, pady=6)
+        self.total_label = self.label(pager, '共 0 篇', size=11, color=MUTED)
         self.total_label.pack(side='left')
-        self.button(pager,'›',lambda:self.turn_page(1),width=33,height=28).pack(side='right')
-        self.page_label = self.label(pager,'1 / 1',size=12,width=70)
-        self.page_label.pack(side='right')
-        self.button(pager,'‹',lambda:self.turn_page(-1),width=33,height=28).pack(side='right')
-        actions = ctk.CTkFrame(parent, fg_color=WHITE, corner_radius=10, border_width=1, border_color=LINE)
-        actions.pack(fill='x', pady=(16,0))
-        self.selection_label = self.label(actions,'已选择 0 篇',size=13,bold=True,width=115)
-        self.selection_label.pack(side='left',padx=(14,10),pady=18)
-        self.label(actions,'保存格式',size=12,color=MUTED).pack(side='left',padx=(0,10))
-        for fmt in FORMATS:
-            ctk.CTkCheckBox(actions,text=fmt,variable=self.format_vars[fmt],width=75 if fmt!='Markdown' else 106,
-                font=(FONT,12),checkbox_width=16,checkbox_height=16,fg_color=GREEN,border_color='#AAB3AA',
-                command=self.save_formats).pack(side='left',padx=5)
-        self.download_btn = self.button(actions,'下载所选',self.download_articles,primary=True,width=115)
-        self.download_btn.pack(side='right',padx=14,pady=12)
+        self.pager_buttons_frame = ctk.CTkFrame(pager, fg_color='transparent')
+        self.pager_buttons_frame.pack(side='right')
+
+        self.rows = ctk.CTkScrollableFrame(
+            self.table,
+            height=60,
+            fg_color=WHITE,
+            corner_radius=0,
+            scrollbar_button_color='#D1D7CF',
+            scrollbar_button_hover_color='#B2BBB0',
+        )
+        self.rows.pack(fill='both', expand=True, padx=1)
+
+        self._refresh_format_chips()
+        self._refresh_extras_trigger_labels()
 
     @staticmethod
-    def _columns(frame):
-        frame.grid_columnconfigure(0,minsize=44)
-        frame.grid_columnconfigure(1,weight=1)
-        frame.grid_columnconfigure(2,minsize=118)
-        frame.grid_columnconfigure(3,minsize=85)
-        frame.grid_columnconfigure(4,minsize=40)
+    def _columns(frame: ctk.CTkFrame) -> None:
+        frame.grid_columnconfigure(0, minsize=44)
+        frame.grid_columnconfigure(1, weight=1)
+        frame.grid_columnconfigure(2, minsize=108)
+        frame.grid_columnconfigure(3, minsize=86)
+        frame.grid_columnconfigure(4, minsize=48)
 
-    def _build_links(self,parent):
-        self.label(parent,'链接下载',size=28,bold=True).pack(anchor='w')
-        self.label(parent,'粘贴文章链接，按需要保存文字、图片和 PDF。',color=MUTED).pack(anchor='w',pady=(6,24))
-        card=ctk.CTkFrame(parent,fg_color=WHITE,corner_radius=10,border_width=1,border_color=LINE)
-        card.pack(fill='both',expand=True)
-        self.label(card,'文章链接',size=14,bold=True).pack(anchor='w',padx=22,pady=(20,6))
-        self.label(card,'每行一条，也可以直接粘贴带链接的文字。',size=12,color=MUTED).pack(anchor='w',padx=22)
-        self.link_text=ctk.CTkTextbox(card,fg_color='#F8F9F6',border_width=1,border_color=LINE,font=(FONT,14),height=240)
-        self.link_text.pack(fill='both',expand=True,padx=22,pady=18)
-        self.label(card,'保存格式与文章库中的选择一致，可在下方设置。',size=12,color=MUTED).pack(anchor='w',padx=22)
-        format_row=ctk.CTkFrame(card,fg_color='transparent')
-        format_row.pack(fill='x',padx=22,pady=18)
+    def _create_format_chip(self, parent: tk.Misc, fmt: str) -> ctk.CTkButton:
+        """创建胶囊式格式切换按钮，选中为浅绿底 + 绿框 + 对勾图标。"""
+        chip = ctk.CTkButton(
+            parent,
+            text=fmt,
+            compound='left',
+            command=lambda f=fmt: self._toggle_format(f),
+            height=28,
+            width=10,
+            corner_radius=14,
+            border_width=1,
+            font=(FONT, 12),
+        )
+        self.format_chip_buttons[fmt].append(chip)
+        return chip
+
+    def _toggle_format(self, fmt: str) -> None:
+        self.format_vars[fmt].set(not self.format_vars[fmt].get())
+        self.save_formats()
+        self._refresh_format_chips()
+
+    def _refresh_format_chips(self) -> None:
+        check_icon = self.icons.get('check', GREEN, 12)
+        for fmt, buttons in self.format_chip_buttons.items():
+            selected = bool(self.format_vars[fmt].get())
+            base_w = 88 if fmt == 'Markdown' else 62
+            for btn in buttons:
+                btn.configure(
+                    text=f' {fmt}' if selected else fmt,
+                    image=check_icon if selected else None,
+                    width=base_w + (12 if selected else 0),
+                    fg_color=GREEN_SOFT if selected else WHITE,
+                    hover_color='#D9ECD7' if selected else SURFACE_HOVER,
+                    text_color=GREEN if selected else MUTED,
+                    border_color=GREEN_BORDER if selected else LINE,
+                    font=(FONT, 12, 'bold' if selected else 'normal'),
+                )
+
+    def _extras_summary_text(self) -> str:
+        parts: list[str] = []
+        if self.include_stats_var.get():
+            parts.append('数据')
+        if self.include_comments_var.get():
+            parts.append('留言')
+        return '·'.join(parts) if parts else '未开启'
+
+    def _refresh_extras_trigger_labels(self) -> None:
+        summary = self._extras_summary_text()
+        active = bool(self.include_stats_var.get() or self.include_comments_var.get())
+        text = f' {summary} ▾' if active else ' 附加项 ▾'
+        btn_width = 96 if active and '·' in summary else 84
+        for btn in self.extras_trigger_buttons:
+            btn.configure(
+                text=text,
+                width=btn_width,
+                fg_color=GREEN_SOFT if active else SURFACE_SUBTLE,
+                hover_color='#D9ECD7' if active else SURFACE_HOVER,
+                text_color=GREEN if active else MUTED,
+                border_color=GREEN_BORDER if active else LINE,
+                image=self.icons.get('sliders', GREEN if active else MUTED, 13),
+            )
+
+    def _handle_primary_download(self) -> None:
+        """工具栏智能下载按钮：有勾选时下载选中文章，未勾选时下载全部筛选结果。"""
+        self.download_articles(all_items=not bool(self.selected_ids))
+
+    def _close_extras_popover(self) -> None:
+        if self.extras_popover is not None:
+            try:
+                self.extras_popover.destroy()
+            except tk.TclError:
+                pass
+            self.extras_popover = None
+
+    def _toggle_extras_popover(self, anchor_btn: ctk.CTkButton) -> None:
+        if self.extras_popover is not None:
+            self._close_extras_popover()
+            return
+
+        pop = ctk.CTkFrame(
+            self.main,
+            fg_color=WHITE,
+            corner_radius=12,
+            border_width=1,
+            border_color='#CFD7CC',
+            width=292,
+        )
+        self.extras_popover = pop
+
+        header = ctk.CTkFrame(pop, fg_color='transparent')
+        header.pack(fill='x', padx=16, pady=(14, 8))
+        self.label(header, '附加导出内容', size=13, bold=True).pack(side='left')
+        ctk.CTkButton(
+            header,
+            text='',
+            image=self.icons.get('close', MUTED, 12),
+            width=22,
+            height=22,
+            corner_radius=6,
+            fg_color='transparent',
+            hover_color=SURFACE_HOVER,
+            command=self._close_extras_popover,
+        ).pack(side='right')
+
+        def on_extra_change() -> None:
+            self.save_formats()
+            self._refresh_extras_trigger_labels()
+            comment_row_state = 'normal' if self.include_comments_var.get() else 'disabled'
+            comment_menu.configure(state=comment_row_state)
+
+        ctk.CTkCheckBox(
+            pop,
+            text='文章数据（阅读 / 点赞 / 在看）',
+            variable=self.include_stats_var,
+            font=(FONT, 12),
+            checkbox_width=16,
+            checkbox_height=16,
+            corner_radius=4,
+            fg_color=GREEN,
+            hover_color=GREEN_HOVER,
+            border_color='#AEB7AE',
+            command=on_extra_change,
+        ).pack(anchor='w', padx=16, pady=(2, 2))
+        self.label(pop, '写入导出文章头部作者与发布时间下方', size=11, color=MUTED).pack(anchor='w', padx=40, pady=(0, 10))
+
+        ctk.CTkCheckBox(
+            pop,
+            text='下载精选留言（含点赞与回复）',
+            variable=self.include_comments_var,
+            font=(FONT, 12),
+            checkbox_width=16,
+            checkbox_height=16,
+            corner_radius=4,
+            fg_color=GREEN,
+            hover_color=GREEN_HOVER,
+            border_color='#AEB7AE',
+            command=on_extra_change,
+        ).pack(anchor='w', padx=16, pady=(2, 6))
+
+        fmt_row = ctk.CTkFrame(pop, fg_color='transparent')
+        fmt_row.pack(fill='x', padx=16, pady=(2, 14))
+        self.label(fmt_row, '留言格式', size=12, color=MUTED).pack(side='left', padx=(24, 10))
+        comment_menu = ctk.CTkOptionMenu(
+            fmt_row,
+            values=['Markdown', 'Excel (.xlsx)', 'Markdown + Excel'],
+            variable=self.comment_format_var,
+            width=146,
+            height=28,
+            corner_radius=7,
+            fg_color=SURFACE_SUBTLE,
+            text_color=INK,
+            button_color=SURFACE_SUBTLE,
+            button_hover_color=SURFACE_HOVER,
+            dropdown_fg_color=WHITE,
+            dropdown_hover_color=SURFACE_HOVER,
+            dropdown_text_color=INK,
+            font=(FONT, 12),
+            state='normal' if self.include_comments_var.get() else 'disabled',
+            command=lambda _: on_extra_change(),
+        )
+        comment_menu.pack(side='left')
+
+        # 计算相对 self.main 的坐标，向上弹出在按钮正上方，避免越界
+        self.root.update_idletasks()
+        scale = float(ctk.ScalingTracker.get_widget_scaling(self.main) or 1.0)
+        rel_x = (anchor_btn.winfo_rootx() - self.main.winfo_rootx()) / scale
+        rel_y = (anchor_btn.winfo_rooty() - self.main.winfo_rooty()) / scale
+        main_w = self.main.winfo_width() / scale
+        pop_w = 292
+        clamped_x = max(16, min(rel_x, main_w - pop_w - 20))
+        pop.place(x=clamped_x, y=max(66, rel_y - 10), anchor='sw')
+        pop.lift()
+
+    def _handle_global_click(self, event: tk.Event) -> None:
+        if self.extras_popover is None:
+            return
+        widget = event.widget
+        if _is_descendant(widget, self.extras_popover):
+            return
+        for trigger in self.extras_trigger_buttons:
+            if _is_descendant(widget, trigger):
+                return
+        self._close_extras_popover()
+
+    def _build_links(self, parent: ctk.CTkFrame) -> None:
+        # 顶部标题与右侧主操作区（与文章库 / 下载中心保持一致的头部层级）
+        header = ctk.CTkFrame(parent, fg_color='transparent')
+        header.pack(fill='x')
+        left = ctk.CTkFrame(header, fg_color='transparent')
+        left.pack(side='left')
+        self.label(left, '链接下载', size=26, bold=True).pack(anchor='w')
+        self.label(left, '粘贴单条或多条文章链接，直接保存正文、配图、PDF 与留言。', size=12, color=MUTED).pack(anchor='w', pady=(4, 0))
+
+        top_actions = ctk.CTkFrame(header, fg_color='transparent')
+        top_actions.pack(side='right', pady=(4, 0))
+        self.link_images_btn = self.button(
+            top_actions,
+            '仅存图片',
+            lambda: self.download_links(images_only=True),
+            width=106,
+            height=34,
+            icon_name='image',
+            icon_size=14,
+        )
+        self.link_images_btn.pack(side='left', padx=(0, 8))
+        self.link_download_btn = self.button(
+            top_actions,
+            '开始下载',
+            self.download_links,
+            primary=True,
+            width=124,
+            height=34,
+            icon_name='download',
+            icon_size=14,
+        )
+        self.link_download_btn.pack(side='left')
+
+        # 轻量使用提示条（与文章库提示条统一）
+        tip = ctk.CTkFrame(parent, fg_color=PALE, corner_radius=9)
+        tip.pack(fill='x', pady=(14, 12))
+        ctk.CTkLabel(tip, text='', image=self.icons.get('info', BANNER_TEXT, 15)).pack(side='left', padx=(14, 6), pady=8)
+        self.label(
+            tip,
+            '每行粘贴一条链接，或直接粘贴带链接的微信聊天文字，系统将自动提取并去重。',
+            size=12,
+            color=BANNER_TEXT,
+            anchor='w',
+        ).pack(side='left', fill='x', expand=True, pady=8)
+
+        # 独立底部单行“保存格式”卡片（与文章库底部像素级一致，切页零跳动）
+        format_card = ctk.CTkFrame(parent, fg_color=WHITE, corner_radius=11, border_width=1, border_color=LINE)
+        format_card.pack(side='bottom', fill='x', pady=(10, 0))
+        format_bar = ctk.CTkFrame(format_card, fg_color='transparent')
+        format_bar.pack(fill='x', padx=14, pady=9)
+        self.label(format_bar, '保存格式', size=12, color=MUTED).pack(side='left', padx=(2, 10))
         for fmt in FORMATS:
-            ctk.CTkCheckBox(format_row,text=fmt,variable=self.format_vars[fmt],width=105,font=(FONT,13),fg_color=GREEN,command=self.save_formats).pack(side='left',padx=(0,15))
-        buttons=ctk.CTkFrame(card,fg_color='transparent')
-        buttons.pack(fill='x',padx=22,pady=(0,22))
-        self.button(buttons,'开始下载',self.download_links,primary=True,width=130).pack(side='right')
-        self.button(buttons,'仅保存图片',lambda:self.download_links(images_only=True),width=115).pack(side='right',padx=10)
-        self.button(buttons,'粘贴剪贴板',self.paste_links,width=120).pack(side='left')
+            chip = self._create_format_chip(format_bar, fmt)
+            chip.pack(side='left', padx=(0, 6))
 
-    def _build_downloads(self,parent):
-        self.label(parent,'下载中心',size=28,bold=True).pack(anchor='w')
-        self.download_summary=self.label(parent,'所有下载任务都保存在本机，失败项目可重新尝试。',color=MUTED)
-        self.download_summary.pack(anchor='w',pady=(6,20))
-        buttons=ctk.CTkFrame(parent,fg_color='transparent')
-        buttons.pack(fill='x',pady=(0,15))
-        self.pause_download_btn=self.button(buttons,'暂停队列',self.toggle_queue,width=105)
-        self.pause_download_btn.pack(side='left',padx=(0,10))
-        self.button(buttons,'重试失败 / 继续未完成',self.retry_failed,width=185).pack(side='left')
-        self.button(buttons,'打开保存目录',self.open_directory,width=130).pack(side='right')
-        self.task_rows=ctk.CTkScrollableFrame(parent,fg_color=WHITE,corner_radius=10,border_width=1,border_color=LINE)
-        self.task_rows.pack(fill='both',expand=True)
-        self.label(parent,'最近动态',size=12,color=MUTED).pack(anchor='w',pady=(16,6))
-        self.log_text=ctk.CTkTextbox(parent,height=105,fg_color='#ECEFE8',text_color='#53634F',font=(FONT,11),corner_radius=8)
-        self.log_text.pack(fill='x')
+        link_extras_btn = ctk.CTkButton(
+            format_bar,
+            text='',
+            image=self.icons.get('sliders', INK, 13),
+            compound='left',
+            command=lambda: None,
+            height=28,
+            width=10,
+            corner_radius=14,
+            fg_color=SURFACE_SUBTLE,
+            hover_color=SURFACE_HOVER,
+            text_color=INK,
+            border_width=1,
+            border_color=LINE,
+            font=(FONT, 12),
+        )
+        link_extras_btn.configure(command=lambda b=link_extras_btn: self._toggle_extras_popover(b))
+        link_extras_btn.pack(side='left', padx=(4, 0))
+        self.extras_trigger_buttons.append(link_extras_btn)
+
+        # 主输入卡片：浅灰精致顶栏 + 纯净无内框白底编辑区
+        card = ctk.CTkFrame(parent, fg_color=WHITE, corner_radius=11, border_width=1, border_color=LINE)
+        card.pack(fill='both', expand=True)
+
+        card_bar = ctk.CTkFrame(card, fg_color=SURFACE_SUBTLE, corner_radius=0, height=42)
+        card_bar.pack(fill='x', padx=1, pady=(1, 0))
+        card_bar.pack_propagate(False)
+
+        ctk.CTkLabel(card_bar, text='', image=self.icons.get('link', MUTED, 14)).pack(side='left', padx=(16, 6))
+        self.label(card_bar, '文章链接', size=13, bold=True).pack(side='left')
+        self.link_count_badge = ctk.CTkLabel(
+            card_bar,
+            text='等待粘贴',
+            font=(FONT, 11),
+            text_color=MUTED,
+            fg_color=WHITE,
+            corner_radius=9,
+            height=22,
+            padx=9,
+        )
+        self.link_count_badge.pack(side='left', padx=(10, 0))
+
+        # 右侧轻量幽灵快捷按钮（属于编辑区工具，不与主下载按钮争抢视觉焦点）
+        self.link_clear_btn = ctk.CTkButton(
+            card_bar,
+            text=' 清空',
+            image=self.icons.get('close', MUTED, 11),
+            compound='left',
+            command=self._clear_links,
+            width=58,
+            height=26,
+            corner_radius=7,
+            fg_color='transparent',
+            hover_color=SURFACE_HOVER,
+            text_color=MUTED,
+            font=(FONT, 12),
+        )
+        ctk.CTkButton(
+            card_bar,
+            text=' 粘贴剪贴板',
+            image=self.icons.get('clipboard', GREEN, 13),
+            compound='left',
+            command=self.paste_links,
+            width=96,
+            height=26,
+            corner_radius=7,
+            fg_color='transparent',
+            hover_color=GREEN_SOFT,
+            text_color=GREEN,
+            font=(FONT, 12, 'bold'),
+        ).pack(side='right', padx=(4, 12))
+
+        ctk.CTkFrame(card, height=1, fg_color=LINE).pack(fill='x', padx=1)
+
+        self.link_text = ctk.CTkTextbox(
+            card,
+            fg_color=WHITE,
+            text_color=INK,
+            border_width=0,
+            corner_radius=0,
+            font=(MONO_FONT, 13),
+            scrollbar_button_color='#D1D7CF',
+            scrollbar_button_hover_color='#B2BBB0',
+            height=80,
+        )
+        self.link_text.pack(fill='both', expand=True, padx=14, pady=12)
+        self.link_text.bind('<KeyRelease>', lambda _: self._update_link_count())
+        self.link_text.bind('<<Paste>>', lambda _: self.root.after_idle(self._update_link_count))
+
+        self._refresh_format_chips()
+        self._refresh_extras_trigger_labels()
+        self._update_link_count()
+
+    def _clear_links(self) -> None:
+        self.link_text.delete('1.0', 'end')
+        self._update_link_count()
+
+    def _update_link_count(self) -> None:
+        raw = self.link_text.get('1.0', 'end')
+        has_text = bool(raw.strip())
+        urls = list(dict.fromkeys(url.rstrip(').,，。；;') for url in re.findall(r'https://mp\.weixin\.qq\.com/[^\s<>"\]]+', raw)))
+        count = len(urls)
+        if has_text and not self.link_clear_btn.winfo_ismapped():
+            self.link_clear_btn.pack(side='right', padx=(0, 4))
+        elif not has_text and self.link_clear_btn.winfo_ismapped():
+            self.link_clear_btn.pack_forget()
+
+        if count > 0:
+            self.link_count_badge.configure(
+                text=f'已识别 {count} 条',
+                text_color=GREEN,
+                fg_color=GREEN_SOFT,
+                font=(FONT, 11, 'bold'),
+            )
+            self.link_download_btn.configure(
+                text=f' 开始下载 ({count})',
+                width=126 if count < 10 else 134,
+                state='normal',
+                fg_color=GREEN,
+            )
+            self.link_images_btn.configure(state='normal', text_color=INK)
+        else:
+            self.link_count_badge.configure(
+                text='等待粘贴',
+                text_color=MUTED,
+                fg_color=WHITE,
+                font=(FONT, 11, 'normal'),
+            )
+            self.link_download_btn.configure(
+                text=' 开始下载',
+                width=112,
+                state='disabled',
+                fg_color=GREEN_DISABLED,
+            )
+            self.link_images_btn.configure(state='disabled', text_color=MUTED)
+
+    def _build_downloads(self, parent: ctk.CTkFrame) -> None:
+        header = ctk.CTkFrame(parent, fg_color='transparent')
+        header.pack(fill='x')
+        left = ctk.CTkFrame(header, fg_color='transparent')
+        left.pack(side='left')
+        self.label(left, '下载中心', size=26, bold=True).pack(anchor='w')
+        self.download_summary = self.label(left, '所有下载任务都保存在本机，失败项目可重新尝试。', size=12, color=MUTED)
+        self.download_summary.pack(anchor='w', pady=(4, 0))
+
+        buttons = ctk.CTkFrame(header, fg_color='transparent')
+        buttons.pack(side='right', pady=(4, 0))
+        self.pause_download_btn = self.button(buttons, '暂停队列', self.toggle_queue, width=106, height=34, icon_name='pause', icon_size=13)
+        self.pause_download_btn.pack(side='left', padx=(0, 8))
+        self.button(buttons, '重试失败', self.retry_failed, width=102, height=34, icon_name='refresh', icon_size=13).pack(side='left', padx=(0, 8))
+        self.button(buttons, '打开保存目录', self.open_directory, width=134, height=34, icon_name='folder', icon_size=14).pack(side='left')
+
+        # 汇总进度条卡片
+        self.progress_card = ctk.CTkFrame(parent, fg_color=WHITE, corner_radius=11, border_width=1, border_color=LINE)
+        self.progress_card.pack(fill='x', pady=(14, 12))
+        prog_top = ctk.CTkFrame(self.progress_card, fg_color='transparent')
+        prog_top.pack(fill='x', padx=16, pady=(11, 6))
+        self.progress_title = self.label(prog_top, '暂无进行中的下载任务', size=12, bold=True)
+        self.progress_title.pack(side='left')
+        self.progress_pct_label = self.label(prog_top, '0 / 0', size=12, color=GREEN, bold=True)
+        self.progress_pct_label.pack(side='right')
+        self.progress_bar = ctk.CTkProgressBar(
+            self.progress_card,
+            height=6,
+            corner_radius=3,
+            fg_color=SURFACE_SUBTLE,
+            progress_color=GREEN,
+        )
+        self.progress_bar.pack(fill='x', padx=16, pady=(0, 12))
+        self.progress_bar.set(0)
+
+        # 可折叠底部最近动态条（默认单行收起，释放主列表空间）
+        self.log_drawer = ctk.CTkFrame(parent, fg_color=SURFACE_SUBTLE, corner_radius=10, border_width=1, border_color=LINE)
+        self.log_drawer.pack(side='bottom', fill='x', pady=(10, 0))
+        log_bar = ctk.CTkFrame(self.log_drawer, fg_color='transparent')
+        log_bar.pack(fill='x', padx=14, pady=7)
+        self.latest_log_label = self.label(log_bar, '最新动态：准备就绪', size=11, color=MUTED, anchor='w')
+        self.latest_log_label.pack(side='left', fill='x', expand=True)
+        self.log_toggle_btn = ctk.CTkButton(
+            log_bar,
+            text='展开日志 ▾',
+            command=self._toggle_log_drawer,
+            width=78,
+            height=22,
+            corner_radius=6,
+            fg_color='transparent',
+            hover_color=SURFACE_HOVER,
+            text_color=GREEN,
+            font=(FONT, 11, 'bold'),
+        )
+        self.log_toggle_btn.pack(side='right')
+        self.log_text = ctk.CTkTextbox(
+            self.log_drawer,
+            height=92,
+            fg_color='#F1F3EE',
+            text_color='#4C5C4B',
+            font=(MONO_FONT, 11),
+            corner_radius=8,
+        )
         self.log_text.configure(state='disabled')
 
-    def _build_settings(self,parent):
-        self.label(parent,'设置',size=28,bold=True).pack(anchor='w',pady=(0,20))
-        card=ctk.CTkFrame(parent,fg_color=WHITE,corner_radius=10,border_width=1,border_color=LINE)
+        self.task_rows = ctk.CTkScrollableFrame(
+            parent,
+            height=60,
+            fg_color=WHITE,
+            corner_radius=11,
+            border_width=1,
+            border_color=LINE,
+            scrollbar_button_color='#D1D7CF',
+            scrollbar_button_hover_color='#B2BBB0',
+        )
+        self.task_rows.pack(fill='both', expand=True)
+
+    def _toggle_log_drawer(self) -> None:
+        self.log_expanded = not self.log_expanded
+        if self.log_expanded:
+            self.log_text.pack(fill='x', padx=12, pady=(0, 10))
+            self.log_toggle_btn.configure(text='收起日志 ▴')
+        else:
+            self.log_text.pack_forget()
+            self.log_toggle_btn.configure(text='展开日志 ▾')
+
+    def _build_settings(self, parent: ctk.CTkFrame) -> None:
+        self.label(parent, '设置', size=26, bold=True).pack(anchor='w', pady=(0, 18))
+
+        card = ctk.CTkFrame(parent, fg_color=WHITE, corner_radius=11, border_width=1, border_color=LINE)
         card.pack(fill='x')
-        self.label(card,'保存位置',size=15,bold=True).pack(anchor='w',padx=24,pady=(22,6))
-        self.settings_path=self.label(card,str(self.output_dir),size=12,color=MUTED,anchor='w',wraplength=660)
-        self.settings_path.pack(anchor='w',padx=24,pady=(0,10))
-        self.button(card,'更换目录',self.choose_directory,width=115).pack(anchor='w',padx=24,pady=(0,22))
-        ctk.CTkFrame(card,height=1,fg_color=LINE).pack(fill='x',padx=24)
-        self.label(card,'微信连接',size=15,bold=True).pack(anchor='w',padx=24,pady=(22,6))
-        self.settings_connection=self.label(card,'正在检查连接…',size=12,color=MUTED,wraplength=730,justify='left')
-        self.settings_connection.pack(anchor='w',padx=24,pady=(0,12))
-        row=ctk.CTkFrame(card,fg_color='transparent')
-        row.pack(fill='x',padx=24,pady=(0,22))
-        self.button(row,'连接 / 断开微信',self.toggle_connection,width=140).pack(side='left',padx=(0,10))
-        self.button(row,'恢复连接',lambda:self.run(lambda:self.engine.start(False)),width=110).pack(side='left')
-        self.label(card,'连接期间使用本机代理；断开或退出会恢复连接前的网络设置。首次连接需要确认本机证书。',size=11,color=MUTED,wraplength=740,justify='left').pack(anchor='w',padx=24,pady=(0,22))
-        notice=ctk.CTkFrame(parent,fg_color='transparent')
-        notice.pack(fill='x',pady=24)
-        self.label(notice,'公众号下载助手 2.0',size=14,bold=True).pack(anchor='w')
-        self.label(notice,'文章正文、图片和任务记录保存在本机。历史列表取决于微信当前可见内容和有效会话。',size=12,color=MUTED,wraplength=750,justify='left').pack(anchor='w',pady=8)
-        self.button(notice,'第三方组件与许可',self.show_licenses,width=160).pack(anchor='w',pady=10)
 
-    def post(self,callback):
-        if not self.closed:self.events.put(callback)
+        # 保存位置区
+        dir_row = ctk.CTkFrame(card, fg_color='transparent')
+        dir_row.pack(fill='x', padx=24, pady=20)
+        dir_info = ctk.CTkFrame(dir_row, fg_color='transparent')
+        dir_info.pack(side='left', fill='x', expand=True)
+        self.label(dir_info, '保存位置', size=15, bold=True).pack(anchor='w')
+        self.settings_path = self.label(dir_info, str(self.output_dir), size=12, color=MUTED, anchor='w', wraplength=540)
+        self.settings_path.pack(anchor='w', pady=(5, 0))
+        self.button(dir_row, '更换目录', self.choose_directory, width=116, height=34, icon_name='folder', icon_size=14).pack(side='right')
 
-    def _drain(self):
-        if self.closed:return
+        ctk.CTkFrame(card, height=1, fg_color=LINE_SUBTLE).pack(fill='x', padx=24)
+
+        # 微信连接区
+        conn_section = ctk.CTkFrame(card, fg_color='transparent')
+        conn_section.pack(fill='x', padx=24, pady=20)
+        self.label(conn_section, '微信连接与本机代理', size=15, bold=True).pack(anchor='w')
+        self.settings_connection = self.label(conn_section, '正在检查连接…', size=12, color=MUTED, wraplength=700, justify='left')
+        self.settings_connection.pack(anchor='w', pady=(6, 12))
+        btn_row = ctk.CTkFrame(conn_section, fg_color='transparent')
+        btn_row.pack(fill='x', pady=(0, 12))
+        self.button(btn_row, '连接 / 断开微信', self.toggle_connection, width=136, height=34).pack(side='left', padx=(0, 10))
+        self.button(btn_row, '恢复连接', lambda: self.run(lambda: self.engine.start(False)), width=106, height=34, icon_name='refresh', icon_size=13).pack(side='left')
+        self.label(
+            conn_section,
+            '连接期间使用本机代理；断开或退出会自动恢复连接前的网络设置。首次连接需要确认本机证书。',
+            size=11,
+            color=MUTED,
+            wraplength=720,
+            justify='left',
+        ).pack(anchor='w')
+
+        # 关于与许可卡片
+        notice = ctk.CTkFrame(parent, fg_color=WHITE, corner_radius=11, border_width=1, border_color=LINE)
+        notice.pack(fill='x', pady=(14, 0))
+        notice_inner = ctk.CTkFrame(notice, fg_color='transparent')
+        notice_inner.pack(fill='x', padx=24, pady=18)
+        self.label(notice_inner, '公众号下载助手 2.5', size=14, bold=True).pack(anchor='w')
+        self.label(
+            notice_inner,
+            '文章正文、配图、文章数据与留言仅保存在本机，不上传云端。历史列表取决于微信当前可见内容和有效会话。',
+            size=12,
+            color=MUTED,
+            wraplength=720,
+            justify='left',
+        ).pack(anchor='w', pady=(6, 12))
+        self.button(notice_inner, '第三方组件与许可', self.show_licenses, width=156, height=34).pack(anchor='w')
+
+    def post(self, callback: Callable[[], None]) -> None:
+        if not self.closed:
+            self.events.put(callback)
+
+    def _drain(self) -> None:
+        if self.closed:
+            return
         for _ in range(120):
-            try:self.events.get_nowait()()
-            except queue.Empty:break
-            except Exception as exc:self.log('界面更新未完成，请切换页面重试。')
-        self.root.after(70,self._drain)
-
-    def run(self,operation,on_success=None):
-        def worker():
             try:
-                result=operation()
-                if on_success:self.post(lambda r=result:on_success(r))
+                self.events.get_nowait()()
+            except queue.Empty:
+                break
             except Exception as exc:
-                text=str(exc) if isinstance(exc,DownloadError) else '操作未完成，请检查连接后再试。'
+                LOGGER.exception('界面事件回调执行失败: %s', exc)
+                self.log('界面更新未完成，请切换页面重试。')
+        self.root.after(70, self._drain)
+
+    def run(self, operation: Callable[[], Any], on_success: Optional[Callable[[Any], None]] = None) -> None:
+        def worker() -> None:
+            try:
+                result = operation()
+                if on_success:
+                    self.post(lambda r=result: on_success(r))
+            except Exception as exc:
+                text = str(exc) if isinstance(exc, DownloadError) else '操作未完成，请检查连接后再试。'
                 self.log(text)
-                self.post(lambda text=text:messagebox.showerror('操作未完成',text,parent=self.root))
+                self.post(lambda msg=text: messagebox.showerror('操作未完成', msg, parent=self.root))
             finally:
                 self.post(self._operation_finished)
-        self.operation_busy=True
-        self.connect_btn.configure(state='disabled')
-        threading.Thread(target=worker,daemon=True).start()
 
-    def _operation_finished(self):
-        self.operation_busy=False
+        self.operation_busy = True
+        self.connect_btn.configure(state='disabled')
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _operation_finished(self) -> None:
+        self.operation_busy = False
         self.connect_btn.configure(state='normal')
         self._update_connection()
         self.changed()
 
-    def _update_connection(self):
-        connected=self.engine.connected
-        self.connection_badge.configure(text='●  微信已连接' if connected else '●  未连接微信',text_color=GREEN if connected else MUTED,fg_color='#E1EFDA' if connected else '#EDEFE9')
+    def _update_connection(self) -> None:
+        connected = self.engine.connected
+        self.connection_pill.configure(fg_color=GREEN_SOFT if connected else '#EAECE6')
+        self.connection_dot.configure(fg_color=GREEN if connected else MUTED)
+        self.connection_badge.configure(
+            text='微信已连接' if connected else '未连接微信',
+            text_color=GREEN if connected else MUTED,
+        )
         self.connect_btn.configure(text='断开连接' if connected else '连接微信')
         self.settings_connection.configure(text=self.engine.state)
-        if self.closing:self.hint.configure(text='正在保存当前文章并恢复网络设置，请稍候…')
+        if self.closing:
+            self.hint.configure(text='正在保存当前文章并恢复网络设置，请稍候…')
 
-    def _refresh(self):
-        if self.closed:return
+    def _refresh(self) -> None:
+        if self.closed:
+            return
         if self.engine.process and self.engine.process.poll() is not None:
-            self.engine.connected=False
-            self.engine.state='连接已断开，点击连接微信重新尝试。'
+            self.engine.connected = False
+            self.engine.state = '连接已断开，点击连接微信重新尝试。'
             self._update_connection()
         if not self.refresh_busy and self.engine.process and self.engine.process.poll() is None:
-            self.refresh_busy=True
-            selected=self.selected_biz
-            def worker():
+            self.refresh_busy = True
+            selected = self.selected_biz
+
+            def worker() -> None:
                 try:
-                    accounts=self.engine.accounts()
+                    accounts = self.engine.accounts()
+                    now = time.monotonic()
+                    accounts = [a for a in accounts if self.deleted_biz_until.get(a.get('biz'), 0) <= now]
                     self.store.sync_accounts(accounts)
-                    state=self.engine.scan(selected) if selected else {}
-                    if selected and state.get('articles'):self.store.merge(selected,state['articles'])
-                    self.post(lambda state=state,biz=selected:self._apply_refresh(state,biz))
-                except DownloadError:pass
-                finally:self.post(lambda:setattr(self,'refresh_busy',False))
-            threading.Thread(target=worker,daemon=True).start()
-        self.root.after(2000,self._refresh)
+                    state = self.engine.scan(selected) if selected and self.deleted_biz_until.get(selected, 0) <= now else {}
+                    if selected and state.get('articles') and self.deleted_biz_until.get(selected, 0) <= now:
+                        self.store.merge(selected, state['articles'])
+                    self.post(lambda s=state, b=selected: self._apply_refresh(s, b))
+                except DownloadError:
+                    pass
+                finally:
+                    self.post(lambda: setattr(self, 'refresh_busy', False))
 
-    def _apply_refresh(self,state,biz):
+            threading.Thread(target=worker, daemon=True).start()
+        self.root.after(2000, self._refresh)
+
+    def _apply_refresh(self, state: dict[str, Any], biz: Optional[str]) -> None:
         if state and biz:
-            self.scan_states[biz]=state
-        if state and biz==self.selected_biz:
-            self.scan_state=state
+            self.scan_states[biz] = state
+        if state and biz == self.selected_biz:
+            self.scan_state = state
         self._update_connection()
+        self._update_downloads_badge()
         self._render_accounts()
-        if self.view=='library':self._render_rows()
-        elif self.view=='downloads':self._render_downloads()
+        if self.view == 'library':
+            self._render_rows()
+        elif self.view == 'downloads':
+            self._render_downloads()
 
-    def changed(self):
+    def changed(self) -> None:
         self.post(self._redraw)
 
-    def _redraw(self):
+    def _redraw(self) -> None:
+        self._update_downloads_badge()
         self._render_accounts()
-        if self.view=='library':self._render_rows()
-        elif self.view=='downloads':self._render_downloads()
+        if self.view == 'library':
+            self._render_rows()
+        elif self.view == 'downloads':
+            self._render_downloads()
 
-    def _render_accounts(self):
-        accounts=self.store.accounts()
-        signature=tuple((a['biz'],a['name'],a.get('effective'),a['biz']==self.selected_biz) for a in accounts)
-        if signature==self.account_signature:return
-        self.account_signature=signature
-        for child in self.account_box.winfo_children():child.destroy()
+    def _update_downloads_badge(self) -> None:
+        items = [x for x in self.store.articles() if x.get('requested_formats')]
+        active_cnt = sum(x['status'] in ('downloading', 'queued') for x in items)
+        if active_cnt > 0:
+            label_text = str(active_cnt) if active_cnt < 100 else '99+'
+            self.downloads_badge.configure(text=label_text, width=max(22, 10 + len(label_text) * 7))
+            if not self.downloads_badge.winfo_ismapped():
+                self.downloads_badge.pack(side='right', padx=(0, 8))
+        else:
+            self.downloads_badge.pack_forget()
+
+    def _render_accounts(self) -> None:
+        accounts = self.store.accounts()
+        counts_map = {a['biz']: len(self.store.articles(a['biz'])) for a in accounts}
+        signature = tuple(
+            (a['biz'], a['name'], a.get('effective'), counts_map[a['biz']], a['biz'] == self.selected_biz)
+            for a in accounts
+        )
+        if signature == self.account_signature:
+            return
+        self.account_signature = signature
+
+        for child in self.account_box.winfo_children():
+            child.destroy()
+
         if not accounts:
-            self.label(self.account_box,'连接微信后，\n公众号会出现在这里。',size=12,color='#AEC1B2',justify='left').pack(anchor='w',padx=15,pady=12)
+            self.label(
+                self.account_box,
+                '连接微信后，\n公众号会出现在这里。',
+                size=12,
+                color=SIDE_MUTED,
+                justify='left',
+            ).pack(anchor='w', padx=12, pady=12)
+
         for account in accounts:
-            ctk.CTkButton(self.account_box,text='◉  '+account['name'],anchor='w',height=39,fg_color=SIDE_ACTIVE if account['biz']==self.selected_biz else 'transparent',
-                hover_color=SIDE_ACTIVE,text_color='#F2F5F1',font=(FONT,13),command=lambda a=account:self.select_account(a['biz'])).pack(fill='x',pady=3,padx=2)
+            biz = account['biz']
+            is_selected = biz == self.selected_biz
+            count_val = counts_map[biz]
+            base_bg = SIDE_ACTIVE if is_selected else 'transparent'
+
+            row = ctk.CTkFrame(self.account_box, fg_color=base_bg, corner_radius=8, height=38, cursor='hand2')
+            row.pack(fill='x', pady=2, padx=2)
+            row.pack_propagate(False)
+
+            avatar_lbl = ctk.CTkLabel(row, text='', image=self.icons.avatar(biz, account['name'], 22))
+            avatar_lbl.pack(side='left', padx=(9, 8))
+
+            display_name = account['name'][:9] + ('…' if len(account['name']) > 9 else '')
+            name_lbl = self.label(
+                row,
+                display_name,
+                size=13,
+                color=SIDE_TEXT,
+                bold=is_selected,
+                anchor='w',
+            )
+            name_lbl.pack(side='left', fill='x', expand=True)
+
+            # 默认显示文章总数，Hover 时切换为柔和的移除按钮
+            count_lbl = self.label(row, str(count_val) if count_val else '', size=11, color=SIDE_MUTED)
+            count_lbl.pack(side='right', padx=(4, 10))
+
+            del_btn = ctk.CTkButton(
+                row,
+                text='',
+                image=self.icons.get('close', SIDE_MUTED, 11),
+                width=22,
+                height=22,
+                corner_radius=6,
+                fg_color='transparent',
+                hover_color=DANGER_HOVER,
+                command=lambda a=account: self.delete_account(a),
+            )
+
+            def on_enter(_event: tk.Event, r: ctk.CTkFrame = row, sel: bool = is_selected, cl: ctk.CTkLabel = count_lbl, db: ctk.CTkButton = del_btn) -> None:
+                if not sel:
+                    r.configure(fg_color=SIDE_HOVER)
+                if cl.winfo_ismapped():
+                    cl.pack_forget()
+                if not db.winfo_ismapped():
+                    db.pack(side='right', padx=(2, 6))
+
+            def on_leave(event: tk.Event, r: ctk.CTkFrame = row, sel: bool = is_selected, cl: ctk.CTkLabel = count_lbl, db: ctk.CTkButton = del_btn) -> None:
+                target = r.winfo_containing(event.x_root, event.y_root)
+                if _is_descendant(target, r):
+                    return
+                r.configure(fg_color=SIDE_ACTIVE if sel else 'transparent')
+                if db.winfo_ismapped():
+                    db.pack_forget()
+                if not cl.winfo_ismapped():
+                    cl.pack(side='right', padx=(4, 10))
+
+            for w in (row, avatar_lbl, name_lbl, count_lbl, del_btn):
+                w.bind('<Enter>', on_enter)
+                w.bind('<Leave>', on_leave)
+            for w in (row, avatar_lbl, name_lbl, count_lbl):
+                w.bind('<Button-1>', lambda _, b=biz: self.select_account(b))
+
         if not self.selected_biz and accounts:
-            saved=self.store.settings().get('selected_biz')
-            preferred=next((a for a in accounts if a['biz']==saved),None)
-            if preferred is None:preferred=max(accounts,key=lambda a:len(self.store.articles(a['biz'])))
+            saved = self.store.settings().get('selected_biz')
+            preferred = next((a for a in accounts if a['biz'] == saved), None)
+            if preferred is None:
+                preferred = max(accounts, key=lambda a: len(self.store.articles(a['biz'])))
             self.select_account(preferred['biz'])
 
-    def select_account(self,biz):
-        self.selected_biz=biz
-        self.store.set_setting('selected_biz',biz)
-        self.selected_ids.clear();self.page=1;self.table_signature=None;self.account_signature=None
-        self.scan_state=self.scan_states.get(biz,{})
+    def delete_account(self, account: dict[str, Any]) -> None:
+        biz = account['biz']
+        name = account['name']
+        confirmed = show_confirm_modal(
+            self.root,
+            title='移除公众号',
+            message=f'确定从列表中移除公众号「{name}」吗？\n\n仅移除左侧列表、会话和文章索引，已下载到本地硬盘的文件不会被删除。',
+            confirm_text='确认移除',
+            cancel_text='取消',
+            danger=True,
+        )
+        if not confirmed:
+            return
+        self.deleted_biz_until[biz] = time.monotonic() + 5
+        self.scan_states.pop(biz, None)
+        if self.selected_biz == biz:
+            self.selected_biz = None
+            self.scan_state = {}
+            self.selected_ids.clear()
+            self.page = 1
+        self.store.delete_account(biz, remove_articles=True)
+        self.account_signature = None
+        self.table_signature = None
+        self.download_signature = None
+        self._redraw()
+        self.toast.show(f'已移除公众号「{name}」', kind='info')
+
+        def worker() -> None:
+            self.engine.delete_account(biz)
+            self.log(f'已移除公众号：{name}')
+            self.changed()
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def select_account(self, biz: str) -> None:
+        self.selected_biz = biz
+        self.store.set_setting('selected_biz', biz)
+        self.selected_ids.clear()
+        self.page = 1
+        self.table_signature = None
+        self.account_signature = None
+        self.scan_state = self.scan_states.get(biz, {})
         self.show_view('library')
         self._render_accounts()
-        self.root.after(10,self._refresh_once)
+        self.root.after(10, self._refresh_once)
 
-    def _refresh_once(self):
-        if not self.selected_biz:return
-        biz=self.selected_biz
-        def worker():
+    def _refresh_once(self) -> None:
+        if not self.selected_biz:
+            return
+        biz = self.selected_biz
+
+        def worker() -> None:
             try:
-                state=self.engine.scan(biz)
-                if state.get('articles'):self.store.merge(biz,state['articles'])
-                self.post(lambda:self._set_scan(biz,state))
-            except DownloadError:pass
-        threading.Thread(target=worker,daemon=True).start()
+                state = self.engine.scan(biz)
+                if state.get('articles'):
+                    self.store.merge(biz, state['articles'])
+                self.post(lambda: self._set_scan(biz, state))
+            except DownloadError:
+                pass
 
-    def _set_scan(self,biz,state):
-        self.scan_states[biz]=state
-        if biz==self.selected_biz:
-            self.scan_state=state
-            previous=state.get('options') or {}
-            label={'all':'全部历史','recent':'最近30篇','date':'自定义日期'}.get(previous.get('mode'))
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _set_scan(self, biz: str, state: dict[str, Any]) -> None:
+        self.scan_states[biz] = state
+        if biz == self.selected_biz:
+            self.scan_state = state
+            previous = state.get('options') or {}
+            label = {'all': '全部历史', 'recent': '最近30篇', 'date': '自定义日期'}.get(previous.get('mode'))
             if label:
                 self.scope.set(label)
                 self.scope_changed(label)
-                if previous.get('mode')=='date':
-                    for entry,key in ((self.after_date,'after'),(self.before_date,'before')):
+                if previous.get('mode') == 'date':
+                    for entry, key in ((self.after_date, 'after'), (self.before_date, 'before')):
                         if previous.get(key):
-                            entry.delete(0,'end');entry.insert(0,datetime.fromtimestamp(previous[key]).strftime('%Y-%m-%d'))
+                            entry.delete(0, 'end')
+                            entry.insert(0, datetime.fromtimestamp(previous[key]).strftime('%Y-%m-%d'))
             self._render_rows()
 
-    def show_view(self,key):
-        self.view=key
-        for name,page in self.pages.items():
+    def show_view(self, key: str) -> None:
+        self._close_extras_popover()
+        self.view = key
+        for name, page in self.pages.items():
             page.pack_forget()
-            self.nav_buttons[name].configure(fg_color=SIDE_ACTIVE if name==key else 'transparent')
-        self.pages[key].pack(fill='both',expand=True)
-        name=next((a['name'] for a in self.store.accounts() if a['biz']==self.selected_biz),'')
-        titles={'library':'文章库'+(' / '+name if name else ''),'links':'链接下载','downloads':'下载中心','settings':'设置'}
+            active = name == key
+            self.nav_rows[name].configure(fg_color=SIDE_ACTIVE if active else 'transparent')
+            self.nav_buttons[name].configure(
+                fg_color='transparent',
+                hover_color=SIDE_ACTIVE if active else SIDE_HOVER,
+                font=(FONT, 14, 'bold' if active else 'normal'),
+            )
+        self.pages[key].pack(fill='both', expand=True)
+        acc_name = next((a['name'] for a in self.store.accounts() if a['biz'] == self.selected_biz), '')
+        titles = {
+            'library': '文章库' + (' / ' + acc_name if acc_name else ''),
+            'links': '链接下载',
+            'downloads': '下载中心',
+            'settings': '设置',
+        }
         self.breadcrumb.configure(text=titles[key])
-        if key=='library':self._render_rows()
-        if key=='downloads':self._render_downloads()
+        if key == 'library':
+            self._render_rows()
+        elif key == 'downloads':
+            self._render_downloads()
+        elif key == 'links':
+            self._update_link_count()
 
-    def filter_status(self,status):
-        self.status_filter=status;self.page=1;self.table_signature=None;self._render_rows()
+    def filter_status(self, status: str) -> None:
+        self.status_filter = status
+        self.page = 1
+        self.table_signature = None
+        self._render_rows()
 
-    def _search_changed(self):
-        self.page=1;self.table_signature=None;self._render_rows()
+    def _search_changed(self) -> None:
+        has_text = bool(self.search.get().strip())
+        if has_text and not self.search_clear_btn.winfo_ismapped():
+            self.search_clear_btn.pack(side='right', padx=(2, 6))
+        elif not has_text and self.search_clear_btn.winfo_ismapped():
+            self.search_clear_btn.pack_forget()
+        self.page = 1
+        self.table_signature = None
+        self._render_rows()
 
-    def filtered_articles(self):
-        items=self.store.articles(self.selected_biz) if self.selected_biz else []
-        query=self.search.get().strip().lower()
-        def matches(item):
-            status=item.get('status','pending')
-            status_ok=self.status_filter=='all' or status==self.status_filter or (self.status_filter=='pending' and status in ('pending','paused','missing'))
+    def _clear_search(self) -> None:
+        self.search_entry.delete(0, 'end')
+        self.search.set('')
+
+    def _on_table_resize(self, event: tk.Event) -> None:
+        width = int(getattr(event, 'width', 0))
+        if abs(width - self._last_table_width) < 28:
+            return
+        self._last_table_width = width
+        if self._resize_after_id:
+            try:
+                self.root.after_cancel(self._resize_after_id)
+            except tk.TclError:
+                pass
+        self._resize_after_id = self.root.after(140, self._rerender_after_resize)
+
+    def _rerender_after_resize(self) -> None:
+        self._resize_after_id = None
+        if self.view == 'library':
+            self.table_signature = None
+            self._render_rows()
+
+    def filtered_articles(self) -> list[dict[str, Any]]:
+        items = self.store.articles(self.selected_biz) if self.selected_biz else []
+        query = self.search.get().strip().lower()
+
+        def matches(item: dict[str, Any]) -> bool:
+            status = item.get('status', 'pending')
+            status_ok = (
+                self.status_filter == 'all'
+                or status == self.status_filter
+                or (self.status_filter == 'pending' and status in ('pending', 'paused', 'missing'))
+            )
             return status_ok and (not query or query in item['title'].lower())
+
         return [item for item in items if matches(item)]
 
-    def _render_rows(self):
-        if self.view!='library':return
-        accounts=self.store.accounts();name=next((a['name'] for a in accounts if a['biz']==self.selected_biz),'公众号文章库')
+    def _render_pager(self, pages: int) -> None:
+        for child in self.pager_buttons_frame.winfo_children():
+            child.destroy()
+
+        ctk.CTkButton(
+            self.pager_buttons_frame,
+            text='‹',
+            command=lambda: self.turn_page(-1),
+            width=30,
+            height=28,
+            corner_radius=7,
+            fg_color=WHITE,
+            hover_color=SURFACE_HOVER,
+            text_color=INK if self.page > 1 else '#BCC3BC',
+            border_width=1,
+            border_color=LINE,
+            font=(FONT, 14),
+            state='normal' if self.page > 1 else 'disabled',
+        ).pack(side='left', padx=(0, 4))
+
+        for token in _build_page_tokens(self.page, pages):
+            if token == '…':
+                self.label(self.pager_buttons_frame, '…', size=12, color=MUTED, width=20).pack(side='left', padx=2)
+            else:
+                page_num = int(token)
+                is_current = page_num == self.page
+                ctk.CTkButton(
+                    self.pager_buttons_frame,
+                    text=str(page_num),
+                    command=lambda p=page_num: self.go_page(p),
+                    width=30,
+                    height=28,
+                    corner_radius=7,
+                    fg_color=GREEN if is_current else 'transparent',
+                    hover_color=GREEN_HOVER if is_current else SURFACE_HOVER,
+                    text_color='white' if is_current else INK,
+                    font=(FONT, 12, 'bold' if is_current else 'normal'),
+                ).pack(side='left', padx=2)
+
+        ctk.CTkButton(
+            self.pager_buttons_frame,
+            text='›',
+            command=lambda: self.turn_page(1),
+            width=30,
+            height=28,
+            corner_radius=7,
+            fg_color=WHITE,
+            hover_color=SURFACE_HOVER,
+            text_color=INK if self.page < pages else '#BCC3BC',
+            border_width=1,
+            border_color=LINE,
+            font=(FONT, 14),
+            state='normal' if self.page < pages else 'disabled',
+        ).pack(side='left', padx=(4, 0))
+
+    def _render_rows(self) -> None:
+        if self.view != 'library':
+            return
+        accounts = self.store.accounts()
+        name = next((a['name'] for a in accounts if a['biz'] == self.selected_biz), '公众号文章库')
         self.library_title.configure(text=name)
-        self.library_subtitle.configure(text='管理历史文章，保存正文与图片。' if self.selected_biz else '连接微信，打开一篇文章，即可开始整理这个公众号的历史内容。')
-        self.breadcrumb.configure(text='文章库 / '+name if self.selected_biz else '文章库')
-        all_items=self.store.articles(self.selected_biz) if self.selected_biz else []
-        counts={'all':len(all_items),'done':sum(x['status']=='done' for x in all_items),'pending':sum(x['status'] in ('pending','paused','missing') for x in all_items),'failed':sum(x['status']=='failed' for x in all_items)}
-        for key,title in [('all','全部文章'),('done','已下载'),('pending','待下载'),('failed','失败')]:
-            self.stat_buttons[key].configure(text=f'{title}  {counts[key]}',text_color=GREEN if self.status_filter==key else MUTED)
-        items=self.filtered_articles();pages=max(1,(len(items)+self.page_size-1)//self.page_size);self.page=min(self.page,pages)
-        page_items=items[(self.page-1)*self.page_size:self.page*self.page_size]
-        self.current_page_items=page_items
-        self.total_label.configure(text=f'共 {len(items)} 篇'+(' · 列表为本次微信可见内容' if items else ''))
-        self.page_label.configure(text=f'{self.page} / {pages}')
-        state=self.scan_state
+        self.library_subtitle.configure(
+            text='管理历史文章，保存正文、配图、文章数据与精选留言。'
+            if self.selected_biz
+            else '连接微信，打开一篇文章，即可开始整理这个公众号的历史内容。'
+        )
+        self.breadcrumb.configure(text='文章库 / ' + name if self.selected_biz else '文章库')
+
+        all_items = self.store.articles(self.selected_biz) if self.selected_biz else []
+        counts = {
+            'all': len(all_items),
+            'done': sum(x['status'] == 'done' for x in all_items),
+            'pending': sum(x['status'] in ('pending', 'paused', 'missing') for x in all_items),
+            'failed': sum(x['status'] == 'failed' for x in all_items),
+        }
+        for key, widgets in self.stat_tabs.items():
+            active = self.status_filter == key
+            widgets['text'].configure(
+                text_color=GREEN if active else MUTED,
+                font=(FONT, 13, 'bold' if active else 'normal'),
+            )
+            widgets['count'].configure(
+                text=str(counts[key]),
+                text_color=GREEN if active else MUTED,
+                fg_color=GREEN_SOFT if active else SURFACE_SUBTLE,
+                font=(FONT, 11, 'bold' if active else 'normal'),
+            )
+            widgets['indicator'].configure(fg_color=GREEN if active else 'transparent')
+
+        items = self.filtered_articles()
+        pages = max(1, (len(items) + self.page_size - 1) // self.page_size)
+        self.page = min(self.page, pages)
+        page_items = items[(self.page - 1) * self.page_size : self.page * self.page_size]
+        self.current_page_items = page_items
+
+        self.total_label.configure(text=f'共 {len(items)} 篇' + (' · 列表为本次微信可见内容' if items else ''))
+        self._render_pager(pages)
+
+        state = self.scan_state
         self.scan_label.configure(text=state.get('message') or ('选择读取范围，点击“读取文章”。' if self.selected_biz else ''))
-        running=state.get('status')=='running'
-        self.read_btn.configure(text='继续读取' if state.get('status')=='paused' else '读取中…' if running else '读取文章',state='disabled' if running or not self.selected_biz else 'normal')
-        if running and not self.pause_scan_btn.winfo_ismapped():self.pause_scan_btn.pack(side='left',padx=(0,10))
-        elif not running:self.pause_scan_btn.pack_forget()
-        self.selection_label.configure(text=f'已选择 {len(self.selected_ids)} 篇')
-        self.download_btn.configure(text=f'下载 {len(self.selected_ids)} 篇' if self.selected_ids else '下载所选',state='normal' if self.selected_ids else 'disabled')
-        signature=tuple((x['id'],x['title'],x['status'],x.get('error'),x['id'] in self.selected_ids) for x in page_items)
-        signature=(self.selected_biz,self.page,signature)
-        if signature==self.table_signature:return
-        self.table_signature=signature
-        for child in self.rows.winfo_children():child.destroy()
-        self.row_variables={}
+        running = state.get('status') == 'running'
+        read_text = ' 继续读取' if state.get('status') == 'paused' else ' 读取中…' if running else ' 读取文章'
+        self.read_btn.configure(text=read_text, state='disabled' if running or not self.selected_biz else 'normal')
+        if running and not self.pause_scan_btn.winfo_ismapped():
+            self.pause_scan_btn.pack(side='left', padx=(0, 10), before=self.download_btn)
+        elif not running:
+            self.pause_scan_btn.pack_forget()
+
+        sel_count = len(self.selected_ids)
+        if sel_count > 0:
+            self.download_btn.configure(
+                text=f' 下载选中 ({sel_count})',
+                image=self.icons.get('download', '#FFFFFF', 14),
+                width=128 if sel_count < 10 else 136,
+                fg_color=GREEN,
+                hover_color=GREEN_HOVER,
+                text_color='white',
+                border_width=0,
+                font=(FONT, 13, 'bold'),
+                state='normal',
+            )
+        else:
+            has_items = bool(items)
+            self.download_btn.configure(
+                text=' 下载全部',
+                image=self.icons.get('download', GREEN if has_items else MUTED, 14),
+                width=112,
+                fg_color=GREEN_SOFT if has_items else SURFACE_SUBTLE,
+                hover_color='#D8ECD6',
+                text_color=GREEN if has_items else MUTED,
+                border_width=1,
+                border_color=GREEN_BORDER if has_items else LINE,
+                font=(FONT, 13, 'normal'),
+                state='normal' if has_items else 'disabled',
+            )
+
+        scale = float(ctk.ScalingTracker.get_widget_scaling(self.table) or 1.0)
+        table_logical_w = int(self.table.winfo_width() / scale) if self.table.winfo_width() > 100 else 760
+        title_budget_px = max(240, table_logical_w - 310)
+
+        signature = tuple((x['id'], x['title'], x['status'], x.get('error'), x['id'] in self.selected_ids) for x in page_items)
+        signature = (self.selected_biz, self.page, title_budget_px // 25, signature)
+        if signature == self.table_signature:
+            return
+        self.table_signature = signature
+
+        for child in self.rows.winfo_children():
+            child.destroy()
+        self.row_variables: dict[str, tk.BooleanVar] = {}
         self.select_all_var.set(bool(page_items) and all(x['id'] in self.selected_ids for x in page_items))
+
         if not page_items:
-            empty=ctk.CTkFrame(self.rows,fg_color='transparent')
-            empty.pack(fill='both',expand=True,pady=55)
-            self.label(empty,'▤',size=40,color='#A5B5A0').pack(pady=(0,14))
-            self.label(empty,'还没有文章' if not query_active(self) else '没有找到匹配的文章',size=18,bold=True).pack()
-            self.label(empty,'连接微信并打开文章，选择左侧公众号后读取历史。' if not self.selected_biz else '点击上方“读取文章”，或调整搜索与筛选条件。',color=MUTED,size=12).pack(pady=10)
-            if not self.selected_biz:self.button(empty,'连接微信',self.toggle_connection,primary=True,width=120).pack(pady=12)
+            empty = ctk.CTkFrame(self.rows, fg_color='transparent')
+            empty.pack(fill='both', expand=True, pady=48)
+            ctk.CTkLabel(empty, text='', image=self.icons.get('empty_doc', '#8FA395', 46)).pack(pady=(0, 12))
+            self.label(
+                empty,
+                '还没有文章' if not query_active(self) else '没有找到匹配的文章',
+                size=17,
+                bold=True,
+            ).pack()
+            self.label(
+                empty,
+                '连接微信并打开文章，选择左侧公众号后读取历史。'
+                if not self.selected_biz
+                else '点击上方“读取文章”，或调整搜索与筛选条件。',
+                color=MUTED,
+                size=12,
+            ).pack(pady=(8, 12))
+            if not self.selected_biz:
+                self.button(empty, '连接微信', self.toggle_connection, primary=True, width=124, height=36).pack(pady=4)
+            return
+
+        folder_icon = self.icons.get('folder', GREEN, 15)
+        dl_icon = self.icons.get('download', GREEN, 15)
+
         for item in page_items:
-            selected=item['id'] in self.selected_ids
-            row=ctk.CTkFrame(self.rows,fg_color='#F0F7EC' if selected else WHITE,corner_radius=0,height=59)
-            row.pack(fill='x');self._columns(row)
-            var=tk.BooleanVar(value=selected);self.row_variables[item['id']]=var
-            ctk.CTkCheckBox(row,text='',variable=var,width=25,checkbox_width=17,checkbox_height=17,fg_color=GREEN,
-                border_color='#AAB3AA',command=lambda i=item['id'],v=var:self.select_row(i,v.get())).grid(row=0,column=0,padx=(12,7),pady=18)
-            title=item['title'][:37]+('…' if len(item['title'])>37 else '')
-            self.label(row,title,size=14,anchor='w').grid(row=0,column=1,sticky='ew',padx=(6,10))
-            date=datetime.fromtimestamp(item['published']).strftime('%Y-%m-%d') if item.get('published') else '—'
-            self.label(row,date,size=12,color=MUTED).grid(row=0,column=2,sticky='w',padx=6)
-            status=item['status'];color=GREEN if status=='done' else '#AE4C35' if status=='failed' else MUTED
-            self.label(row,STATUS.get(status,status),size=11,color=color,fg_color='#E4F0DD' if status=='done' else '#F2F3EF',corner_radius=6,width=66,height=25).grid(row=0,column=3,padx=6)
-            ctk.CTkButton(row,text='↗' if status=='done' else '↓',width=28,height=28,fg_color='transparent',hover_color=PALE,text_color=GREEN,
-                font=(FONT,18),command=lambda x=item:self.open_item(x) if x['status']=='done' else self.enqueue_items([x])).grid(row=0,column=4,padx=4)
-            ctk.CTkFrame(self.rows,height=1,fg_color='#EFF1EB').pack(fill='x')
+            item_id = item['id']
+            selected = item_id in self.selected_ids
+            base_bg = SURFACE_SELECTED if selected else WHITE
+            row = ctk.CTkFrame(self.rows, fg_color=base_bg, corner_radius=0, height=54, cursor='hand2')
+            row.pack(fill='x')
+            self._columns(row)
 
-    def select_row(self,identity,checked):
-        if checked:self.selected_ids.add(identity)
-        else:self.selected_ids.discard(identity)
-        self.table_signature=None;self._render_rows()
+            var = tk.BooleanVar(value=selected)
+            self.row_variables[item_id] = var
+            cb = ctk.CTkCheckBox(
+                row,
+                text='',
+                variable=var,
+                width=24,
+                checkbox_width=17,
+                checkbox_height=17,
+                corner_radius=4,
+                fg_color=GREEN,
+                hover_color=GREEN_HOVER,
+                border_color='#AEB7AE',
+                command=lambda i=item_id, v=var: self.select_row(i, v.get()),
+            )
+            cb.grid(row=0, column=0, padx=(12, 6), pady=16)
 
-    def select_page(self):
-        checked=self.select_all_var.get()
-        for item in getattr(self,'current_page_items',[]):
-            if checked:self.selected_ids.add(item['id'])
-            else:self.selected_ids.discard(item['id'])
-        self.table_signature=None;self._render_rows()
+            title = _truncate_by_pixels(item['title'], title_budget_px)
+            title_lbl = self.label(row, title, size=13, color=INK, bold=selected, anchor='w')
+            title_lbl.grid(row=0, column=1, sticky='ew', padx=(6, 12))
 
-    def select_all_shortcut(self,event):
-        if self.view=='library' and not isinstance(self.root.focus_get(),(tk.Entry,tk.Text)):
-            self.selected_ids.update(x['id'] for x in self.filtered_articles());self.table_signature=None;self._render_rows();return 'break'
+            date = datetime.fromtimestamp(item['published']).strftime('%Y-%m-%d') if item.get('published') else '—'
+            date_lbl = self.label(row, date, size=12, color=MUTED)
+            date_lbl.grid(row=0, column=2, sticky='w', padx=6)
 
-    def turn_page(self,direction):
-        pages=max(1,(len(self.filtered_articles())+self.page_size-1)//self.page_size)
-        self.page=max(1,min(pages,self.page+direction));self.table_signature=None;self._render_rows()
+            status = item['status']
+            if status == 'done':
+                s_color, s_bg = GREEN, GREEN_SOFT
+            elif status == 'failed':
+                s_color, s_bg = DANGER, DANGER_SOFT
+            else:
+                s_color, s_bg = MUTED, SURFACE_SUBTLE
+            status_lbl = self.label(
+                row,
+                STATUS.get(status, status),
+                size=11,
+                color=s_color,
+                bold=(status == 'done'),
+                fg_color=s_bg,
+                corner_radius=10,
+                width=64,
+                height=24,
+            )
+            status_lbl.grid(row=0, column=3, sticky='w', padx=6)
 
-    def scope_changed(self,value):
-        if value=='自定义日期':self.dates.pack(fill='x',pady=5,before=self.scan_label)
-        else:self.dates.pack_forget()
+            action_btn = ctk.CTkButton(
+                row,
+                text='',
+                image=folder_icon if status == 'done' else dl_icon,
+                width=30,
+                height=30,
+                corner_radius=7,
+                fg_color='transparent',
+                hover_color=GREEN_SOFT,
+                command=lambda x=item: self.open_item(x) if x['status'] == 'done' else self.enqueue_items([x]),
+            )
+            action_btn.grid(row=0, column=4, padx=4)
 
-    def read_articles(self):
-        if not self.selected_biz:return
-        biz=self.selected_biz;scope=self.scope.get();mode={'全部历史':'all','最近30篇':'recent','自定义日期':'date'}[scope]
-        after=before=0
-        if mode=='date':
+            # 整行 Hover 高亮与整行点击切换选中
+            def on_enter(_e: tk.Event, r: ctk.CTkFrame = row, sel: bool = selected) -> None:
+                if not sel:
+                    r.configure(fg_color=SURFACE_HOVER)
+
+            def on_leave(e: tk.Event, r: ctk.CTkFrame = row, sel: bool = selected) -> None:
+                target = r.winfo_containing(e.x_root, e.y_root)
+                if _is_descendant(target, r):
+                    return
+                r.configure(fg_color=SURFACE_SELECTED if sel else WHITE)
+
+            def on_row_click(_e: tk.Event, i: str = item_id, sel: bool = selected) -> None:
+                self.select_row(i, not sel)
+
+            for w in (row, title_lbl, date_lbl, status_lbl, cb, action_btn):
+                w.bind('<Enter>', on_enter)
+                w.bind('<Leave>', on_leave)
+            for w in (row, title_lbl, date_lbl, status_lbl):
+                w.bind('<Button-1>', on_row_click)
+
+            ctk.CTkFrame(self.rows, height=1, fg_color=LINE_SUBTLE).pack(fill='x')
+
+    def select_row(self, identity: str, checked: bool) -> None:
+        if checked:
+            self.selected_ids.add(identity)
+        else:
+            self.selected_ids.discard(identity)
+        self.table_signature = None
+        self._render_rows()
+
+    def clear_selection(self) -> None:
+        self.selected_ids.clear()
+        self.table_signature = None
+        self._render_rows()
+
+    def select_page(self) -> None:
+        checked = self.select_all_var.get()
+        for item in getattr(self, 'current_page_items', []):
+            if checked:
+                self.selected_ids.add(item['id'])
+            else:
+                self.selected_ids.discard(item['id'])
+        self.table_signature = None
+        self._render_rows()
+
+    def select_all_shortcut(self, _event: tk.Event) -> Optional[str]:
+        if self.view == 'library' and not isinstance(self.root.focus_get(), (tk.Entry, tk.Text)):
+            self.selected_ids.update(x['id'] for x in self.filtered_articles())
+            self.table_signature = None
+            self._render_rows()
+            return 'break'
+        return None
+
+    def go_page(self, page_num: int) -> None:
+        pages = max(1, (len(self.filtered_articles()) + self.page_size - 1) // self.page_size)
+        self.page = max(1, min(pages, page_num))
+        self.table_signature = None
+        self._render_rows()
+
+    def turn_page(self, direction: int) -> None:
+        self.go_page(self.page + direction)
+
+    def scope_changed(self, value: str) -> None:
+        if value == '自定义日期':
+            self.dates.pack(fill='x', pady=(0, 6), before=self.scan_label)
+        else:
+            self.dates.pack_forget()
+
+    def read_articles(self) -> None:
+        if not self.selected_biz:
+            return
+        biz = self.selected_biz
+        scope = self.scope.get()
+        mode = {'全部历史': 'all', '最近30篇': 'recent', '自定义日期': 'date'}[scope]
+        after = before = 0
+        if mode == 'date':
             try:
-                after=int(datetime.strptime(self.after_date.get().strip(),'%Y-%m-%d').timestamp())
-                before=int(datetime.strptime(self.before_date.get().strip(),'%Y-%m-%d').timestamp())+86399
-                if before<after:raise ValueError()
-            except ValueError:messagebox.showerror('日期格式','请输入正确的开始、结束日期，例如 2026-01-01。',parent=self.root);return
-        previous=self.scan_state.get('options') or {}
-        resume=self.scan_state.get('status')=='paused' and previous.get('mode')==mode
-        if mode=='date':resume=resume and previous.get('after')==after and previous.get('before')==before
+                after = int(datetime.strptime(self.after_date.get().strip(), '%Y-%m-%d').timestamp())
+                before = int(datetime.strptime(self.before_date.get().strip(), '%Y-%m-%d').timestamp()) + 86399
+                if before < after:
+                    raise ValueError()
+            except ValueError:
+                messagebox.showerror('日期格式', '请输入正确的开始、结束日期，例如 2026-01-01。', parent=self.root)
+                return
+        previous = self.scan_state.get('options') or {}
+        resume = self.scan_state.get('status') == 'paused' and previous.get('mode') == mode
+        if mode == 'date':
+            resume = resume and previous.get('after') == after and previous.get('before') == before
         self.read_btn.configure(state='disabled')
-        self.run(lambda:self.engine.start_scan(biz,mode,30,after,before,resume),lambda state:self._set_scan(biz,state))
+        self.run(
+            lambda: self.engine.start_scan(biz, mode, 30, after, before, resume),
+            lambda state: self._set_scan(biz, state),
+        )
 
-    def pause_scan(self):
-        if self.selected_biz:self.run(lambda:self.engine.pause_scan(self.selected_biz))
+    def pause_scan(self) -> None:
+        if self.selected_biz:
+            self.run(lambda: self.engine.pause_scan(self.selected_biz))
 
-    def save_formats(self):
-        self.store.set_setting('formats',self.formats())
+    def save_formats(self) -> None:
+        self.store.set_setting('formats', [fmt for fmt, var in self.format_vars.items() if var.get()])
+        self.store.set_setting('include_stats', bool(self.include_stats_var.get()))
+        self.store.set_setting('include_comments', bool(self.include_comments_var.get()))
+        self.store.set_setting('comment_format', self.comment_format_var.get())
 
-    def formats(self):return [fmt for fmt,var in self.format_vars.items() if var.get()]
+    def formats(self) -> list[str]:
+        selected = [fmt for fmt, var in self.format_vars.items() if var.get()]
+        if self.include_comments_var.get():
+            choice = self.comment_format_var.get()
+            if choice == 'Markdown':
+                selected.append('留言MD')
+            elif choice == 'Excel (.xlsx)':
+                selected.append('留言Excel')
+            else:
+                selected.extend(['留言MD', '留言Excel'])
+        return selected
 
-    def download_articles(self,all_items=False):
-        items=self.filtered_articles() if all_items else [x for x in self.store.articles(self.selected_biz) if x['id'] in self.selected_ids]
+    def download_articles(self, all_items: bool = False) -> None:
+        items = (
+            self.filtered_articles()
+            if all_items
+            else [x for x in self.store.articles(self.selected_biz) if x['id'] in self.selected_ids]
+        )
         self.enqueue_items(items)
 
-    def enqueue_items(self,items,formats=None):
-        if not items:messagebox.showinfo('没有选择文章','请先选择要下载的文章。',parent=self.root);return
-        try:
-            added,skipped=self.exports.enqueue(items,formats or self.formats())
-            self.log(f'已加入 {added} 篇，跳过已保存或正在处理的 {skipped} 篇。')
-            self.show_view('downloads')
-        except DownloadError as exc:messagebox.showerror('无法开始下载',str(exc),parent=self.root)
-
-    def download_links(self,images_only=False):
-        import re
-        raw=self.link_text.get('1.0','end')
-        urls=[url.rstrip(').,，。；;') for url in re.findall(r'https://mp\.weixin\.qq\.com/[^\s<>"\]]+',raw)]
-        if not urls:messagebox.showinfo('请输入链接','请粘贴公众号文章链接。',parent=self.root);return
-        try:self.enqueue_items(self.store.add_urls(list(dict.fromkeys(urls))),['图片'] if images_only else None)
-        except DownloadError as exc:messagebox.showerror('链接不受支持',str(exc),parent=self.root)
-
-    def paste_links(self):
-        try:self.link_text.insert('end',self.root.clipboard_get())
-        except tk.TclError:pass
-
-    def _render_downloads(self):
-        if self.view!='downloads':return
-        items=[x for x in self.store.articles() if x.get('requested_formats')]
-        counts={state:sum(x['status']==state for x in items) for state in STATUS}
-        self.download_summary.configure(text=f"已保存 {counts['done']} 篇 · 下载中 {counts['downloading']} · 排队 {counts['queued']} · 失败 {counts['failed']} · 暂停 {counts['paused']}")
-        signature=tuple((x['id'],x['title'],x['status'],x.get('error'),tuple(x.get('formats') or [])) for x in items)
-        if signature==getattr(self,'download_signature',None):return
-        self.download_signature=signature
-        for child in self.task_rows.winfo_children():child.destroy()
+    def enqueue_items(
+        self,
+        items: list[dict[str, Any]],
+        formats: Optional[list[str]] = None,
+        include_stats: Optional[bool] = None,
+    ) -> None:
         if not items:
-            self.label(self.task_rows,'还没有下载任务',size=19,bold=True).pack(pady=(65,12))
-            self.label(self.task_rows,'从文章库选择文章，或在“链接下载”中粘贴链接。',size=13,color=MUTED).pack()
-        for item in sorted(items,key=lambda x:x.get('updated',0),reverse=True)[:120]:
-            row=ctk.CTkFrame(self.task_rows,fg_color=WHITE,corner_radius=0)
-            row.pack(fill='x',padx=12,pady=7)
-            text=ctk.CTkFrame(row,fg_color='transparent')
-            text.pack(side='left',fill='x',expand=True,pady=8)
-            self.label(text,item['title'][:48],size=13,bold=True,anchor='w').pack(anchor='w')
-            detail=item.get('error') or ' · '.join(item.get('formats') or item.get('requested_formats') or [])
-            self.label(text,detail,size=11,color='#B35942' if item['status']=='failed' else MUTED,anchor='w',wraplength=620,justify='left').pack(anchor='w',pady=(5,0))
-            self.label(row,STATUS.get(item['status'],item['status']),size=12,color=GREEN if item['status']=='done' else MUTED,width=80).pack(side='right',padx=10)
-            self.button(row,'打开' if item['status']=='done' else '重试',lambda x=item:self.open_item(x) if x['status']=='done' else self.enqueue_items([x]),width=60,height=30).pack(side='right')
-            ctk.CTkFrame(self.task_rows,height=1,fg_color=LINE).pack(fill='x',padx=12)
-
-    def toggle_queue(self):
-        if self.exports.paused.is_set():self.exports.paused.clear();self.pause_download_btn.configure(text='暂停队列');self.log('队列已继续。')
-        else:self.exports.paused.set();self.pause_download_btn.configure(text='继续队列');self.log('当前文章完成后暂停，已排队项目会保留。')
-
-    def retry_failed(self):
-        items=[x for x in self.store.articles() if x['status'] in ('failed','paused','missing') and x.get('requested_formats')]
-        if not items:messagebox.showinfo('无需重试','当前没有失败或未完成的任务。',parent=self.root);return
+            self.toast.show('请先选择要下载的文章', kind='info')
+            return
+        use_stats = bool(self.include_stats_var.get()) if include_stats is None else bool(include_stats)
         try:
-            total=0
-            for item in items:total+=self.exports.enqueue([item],item['requested_formats'])[0]
-            self.exports.paused.clear();self.pause_download_btn.configure(text='暂停队列');self.log(f'已继续 {total} 篇文章。')
-        except DownloadError as exc:messagebox.showerror('无法重试',str(exc),parent=self.root)
+            added, skipped = self.exports.enqueue(items, formats or self.formats(), include_stats=use_stats)
+            self.log(f'已加入 {added} 篇，跳过已保存或正在处理的 {skipped} 篇。')
+            self.toast.show(
+                f'已加入 {added} 篇到下载中心' + (f'（跳过 {skipped} 篇）' if skipped else ''),
+                kind='success' if added else 'info',
+            )
+            self._update_downloads_badge()
+            self.show_view('downloads')
+        except DownloadError as exc:
+            messagebox.showerror('无法开始下载', str(exc), parent=self.root)
 
-    def toggle_connection(self):
-        if self.operation_busy:return
+    def download_links(self, images_only: bool = False) -> None:
+        raw = self.link_text.get('1.0', 'end')
+        urls = [url.rstrip(').,，。；;') for url in re.findall(r'https://mp\.weixin\.qq\.com/[^\s<>"\]]+', raw)]
+        if not urls:
+            self.toast.show('请先粘贴有效的微信公众号文章链接', kind='info')
+            return
+        try:
+            self.enqueue_items(
+                self.store.add_urls(list(dict.fromkeys(urls))),
+                ['图片'] if images_only else None,
+                include_stats=False if images_only else None,
+            )
+        except DownloadError as exc:
+            messagebox.showerror('链接不受支持', str(exc), parent=self.root)
+
+    def paste_links(self) -> None:
+        try:
+            clip = self.root.clipboard_get()
+            if clip:
+                current = self.link_text.get('1.0', 'end').strip()
+                prefix = '\n' if current else ''
+                self.link_text.insert('end', prefix + clip)
+                self._update_link_count()
+                self.toast.show('已粘贴剪贴板内容', kind='info')
+        except tk.TclError:
+            self.toast.show('剪贴板暂无可粘贴的文本', kind='info')
+
+    def _render_downloads(self) -> None:
+        if self.view != 'downloads':
+            return
+        items = [x for x in self.store.articles() if x.get('requested_formats')]
+        counts = {state: sum(x['status'] == state for x in items) for state in STATUS}
+        total = len(items)
+        done = counts['done']
+        active = counts['downloading'] + counts['queued']
+
+        self.download_summary.configure(
+            text=f"已保存 {done} 篇 · 下载中 {counts['downloading']} · 排队 {counts['queued']} · 失败 {counts['failed']} · 暂停 {counts['paused']}"
+        )
+
+        # 更新顶部汇总进度条
+        pct = int(round(done / total * 100)) if total else 0
+        if total == 0:
+            self.progress_title.configure(text='暂无下载任务')
+            self.progress_pct_label.configure(text='0 / 0')
+            self.progress_bar.set(0)
+        elif self.exports.paused.is_set() and active > 0:
+            self.progress_title.configure(text='下载队列已暂停，可随时恢复继续')
+            self.progress_pct_label.configure(text=f'{done} / {total}（{pct}%）')
+            self.progress_bar.set(done / total)
+        elif active > 0:
+            self.progress_title.configure(text='正在归档文章到本地…')
+            self.progress_pct_label.configure(text=f'{done} / {total}（{pct}%）')
+            self.progress_bar.set(max(0.06, done / total))
+        else:
+            self.progress_title.configure(text='当前队列已全部处理完成' if counts['failed'] == 0 else f"处理完成，有 {counts['failed']} 篇可重试")
+            self.progress_pct_label.configure(text=f'{done} / {total}（{pct}%）')
+            self.progress_bar.set(done / total)
+
+        signature = tuple((x['id'], x['title'], x['status'], x.get('error'), tuple(x.get('formats') or [])) for x in items)
+        if signature == self.download_signature:
+            return
+        self.download_signature = signature
+
+        for child in self.task_rows.winfo_children():
+            child.destroy()
+
+        if not items:
+            empty = ctk.CTkFrame(self.task_rows, fg_color='transparent')
+            empty.pack(fill='both', expand=True, pady=52)
+            ctk.CTkLabel(empty, text='', image=self.icons.get('empty_doc', '#8FA395', 46)).pack(pady=(0, 12))
+            self.label(empty, '还没有下载任务', size=17, bold=True).pack()
+            self.label(empty, '从文章库选择文章，或在“链接下载”中粘贴链接。', size=12, color=MUTED).pack(pady=(6, 0))
+            return
+
+        for item in sorted(items, key=lambda x: x.get('updated', 0), reverse=True)[:120]:
+            status = item['status']
+            row_wrap = ctk.CTkFrame(self.task_rows, fg_color=WHITE, corner_radius=0)
+            row_wrap.pack(fill='x', padx=14, pady=(8, 6))
+
+            top_row = ctk.CTkFrame(row_wrap, fg_color='transparent')
+            top_row.pack(fill='x')
+
+            text_col = ctk.CTkFrame(top_row, fg_color='transparent')
+            text_col.pack(side='left', fill='x', expand=True, padx=(0, 12))
+            self.label(text_col, item['title'][:52] + ('…' if len(item['title']) > 52 else ''), size=13, bold=True, anchor='w').pack(anchor='w')
+
+            stats_summary = format_article_stats(item.get('stats'))
+            detail = item.get('error') or stats_summary or '等待导出到本地文章库'
+            self.label(
+                text_col,
+                detail,
+                size=11,
+                color=DANGER if status == 'failed' else MUTED,
+                anchor='w',
+                wraplength=560,
+                justify='left',
+            ).pack(anchor='w', pady=(3, 4))
+
+            # 格式小徽标
+            fmt_list = item.get('formats') or item.get('requested_formats') or []
+            if fmt_list:
+                tags_row = ctk.CTkFrame(text_col, fg_color='transparent')
+                tags_row.pack(anchor='w', pady=(1, 2))
+                for fmt_name in fmt_list[:6]:
+                    short = FORMAT_SHORT_NAMES.get(fmt_name, fmt_name)
+                    ctk.CTkLabel(
+                        tags_row,
+                        text=short,
+                        font=(FONT, 10),
+                        text_color=MUTED,
+                        fg_color=SURFACE_SUBTLE,
+                        corner_radius=5,
+                        height=18,
+                        padx=6,
+                    ).pack(side='left', padx=(0, 5))
+
+            right_col = ctk.CTkFrame(top_row, fg_color='transparent')
+            right_col.pack(side='right')
+            if status == 'done':
+                s_color, s_bg = GREEN, GREEN_SOFT
+            elif status == 'downloading':
+                s_color, s_bg = GREEN, GREEN_SOFT
+            elif status == 'failed':
+                s_color, s_bg = DANGER, DANGER_SOFT
+            else:
+                s_color, s_bg = MUTED, SURFACE_SUBTLE
+
+            self.label(
+                right_col,
+                STATUS.get(status, status),
+                size=11,
+                color=s_color,
+                bold=(status in ('done', 'downloading')),
+                fg_color=s_bg,
+                corner_radius=10,
+                width=68,
+                height=25,
+            ).pack(side='left', padx=(0, 10))
+
+            self.button(
+                right_col,
+                '打开' if status == 'done' else '重试',
+                lambda x=item: self.open_item(x)
+                if x['status'] == 'done'
+                else self.enqueue_items([x], x.get('requested_formats'), include_stats=bool(x.get('include_stats', False))),
+                width=62,
+                height=30,
+            ).pack(side='left')
+
+            # 正在下载项增加细进度条，提供明确反馈
+            if status == 'downloading':
+                bar = ctk.CTkProgressBar(
+                    row_wrap,
+                    height=4,
+                    corner_radius=2,
+                    fg_color=SURFACE_SUBTLE,
+                    progress_color=GREEN,
+                    mode='indeterminate',
+                )
+                bar.pack(fill='x', pady=(6, 2))
+                bar.start()
+
+            ctk.CTkFrame(self.task_rows, height=1, fg_color=LINE_SUBTLE).pack(fill='x', padx=14)
+
+    def toggle_queue(self) -> None:
+        if self.exports.paused.is_set():
+            self.exports.paused.clear()
+            self.pause_download_btn.configure(text=' 暂停队列', image=self.icons.get('pause', INK, 13))
+            self.log('队列已继续。')
+            self.toast.show('下载队列已继续', kind='success')
+        else:
+            self.exports.paused.set()
+            self.pause_download_btn.configure(text=' 继续队列', image=self.icons.get('play', INK, 13))
+            self.log('当前文章完成后暂停，已排队项目会保留。')
+            self.toast.show('下载队列已暂停', kind='info')
+        self._render_downloads()
+
+    def retry_failed(self) -> None:
+        items = [x for x in self.store.articles() if x['status'] in ('failed', 'paused', 'missing') and x.get('requested_formats')]
+        if not items:
+            self.toast.show('当前没有失败或未完成的任务', kind='info')
+            return
+        try:
+            total = 0
+            for item in items:
+                total += self.exports.enqueue(
+                    [item],
+                    item['requested_formats'],
+                    include_stats=bool(item.get('include_stats', False)),
+                )[0]
+            self.exports.paused.clear()
+            self.pause_download_btn.configure(text=' 暂停队列', image=self.icons.get('pause', INK, 13))
+            self.log(f'已继续 {total} 篇文章。')
+            self.toast.show(f'已重试 {total} 篇未完成任务', kind='success')
+            self._update_downloads_badge()
+        except DownloadError as exc:
+            messagebox.showerror('无法重试', str(exc), parent=self.root)
+
+    def toggle_connection(self) -> None:
+        if self.operation_busy:
+            return
         self.hint.configure(text='正在连接微信，请稍候…' if not self.engine.connected else '正在恢复网络设置…')
-        self.run(self.engine.disconnect if self.engine.connected else self.engine.connect,
-            lambda result:self.hint.configure(text='ⓘ  已连接。请在微信中打开文章，新公众号将自动出现在左侧。' if self.engine.connected else 'ⓘ  已断开微信连接，文章列表和已下载文件仍保留。'))
 
-    def connection_guide(self):
-        dialog=ctk.CTkToplevel(self.root);dialog.title('添加公众号');dialog.geometry('560x350');dialog.transient(self.root);dialog.grab_set();dialog.configure(fg_color=BG)
-        self.label(dialog,'打开一篇文章，开始整理这个公众号',size=20,bold=True).pack(anchor='w',padx=26,pady=(25,14))
-        self.label(dialog,'1. 点击主窗口右上角“连接微信”。\n2. 在电脑微信里打开目标公众号任意一篇文章。\n3. 公众号会出现在左侧，选中后点击“读取文章”。',size=13,color=MUTED,justify='left').pack(anchor='w',padx=26,pady=8)
-        self.label(dialog,'没出现？在文章窗口按 ⌘R 刷新；也可以粘贴链接生成新入口。',size=12,color=MUTED).pack(anchor='w',padx=26,pady=(14,8))
-        entry=ctk.CTkEntry(dialog,placeholder_text='粘贴公众号文章链接',height=36,font=(FONT,12));entry.pack(fill='x',padx=26)
-        def copy():
-            from urllib.parse import urlsplit,urlunsplit,parse_qsl,urlencode
+        def on_done(_result: Any) -> None:
+            if self.engine.connected:
+                self.hint.configure(text='已连接。请在微信中打开文章，新公众号将自动出现在左侧。')
+                self.toast.show('微信已连接', kind='success')
+            else:
+                self.hint.configure(text='已断开微信连接，文章列表和已下载文件仍保留。')
+                self.toast.show('已断开微信连接，网络设置已恢复', kind='info')
+
+        self.run(self.engine.disconnect if self.engine.connected else self.engine.connect, on_done)
+
+    def connection_guide(self) -> None:
+        dialog = ctk.CTkToplevel(self.root)
+        dialog.title('添加公众号')
+        dialog.transient(self.root)
+        dialog.resizable(False, False)
+        dialog.configure(fg_color=BG)
+        center_modal(self.root, dialog, 540, 390)
+
+        card = ctk.CTkFrame(dialog, fg_color=WHITE, corner_radius=12, border_width=1, border_color=LINE)
+        card.pack(fill='both', expand=True, padx=18, pady=18)
+
+        self.label(card, '打开一篇文章，开始整理这个公众号', size=18, bold=True).pack(anchor='w', padx=22, pady=(20, 4))
+        self.label(card, '按以下三步操作，即可自动识别并拉取历史文章。', size=12, color=MUTED).pack(anchor='w', padx=22, pady=(0, 14))
+
+        for num, step_text in [
+            ('1', '点击主窗口右上角“连接微信”'),
+            ('2', '在电脑微信中打开目标公众号任意一篇文章'),
+            ('3', '公众号会自动出现在左侧，选中后点击“读取文章”'),
+        ]:
+            step_box = ctk.CTkFrame(card, fg_color=SURFACE_SUBTLE, corner_radius=8)
+            step_box.pack(fill='x', padx=22, pady=3)
+            badge = ctk.CTkLabel(
+                step_box,
+                text=num,
+                font=(FONT, 11, 'bold'),
+                text_color='white',
+                fg_color=GREEN,
+                corner_radius=10,
+                width=20,
+                height=20,
+            )
+            badge.pack(side='left', padx=(12, 10), pady=8)
+            self.label(step_box, step_text, size=12, color=INK).pack(side='left', pady=8)
+
+        self.label(
+            card,
+            f'没出现？在文章窗口按 {REFRESH_KEY} 刷新；也可以粘贴链接生成新入口：',
+            size=12,
+            color=MUTED,
+        ).pack(anchor='w', padx=22, pady=(14, 6))
+
+        entry = ctk.CTkEntry(
+            card,
+            placeholder_text='https://mp.weixin.qq.com/s/...',
+            height=36,
+            fg_color=SURFACE_SUBTLE,
+            border_color=LINE,
+            font=(MONO_FONT, 12),
+        )
+        entry.pack(fill='x', padx=22)
+
+        def copy() -> None:
             try:
-                parsed=urlsplit(entry.get().strip())
-                if parsed.scheme!='https' or parsed.hostname!='mp.weixin.qq.com':raise ValueError()
-                parts=[(k,v) for k,v in parse_qsl(parsed.query) if k!='_download_reload']
-                parts.append(('_download_reload',str(time.time_ns())))
-                link=urlunsplit(parsed._replace(query=urlencode(parts),fragment=''))
-                self.root.clipboard_clear();self.root.clipboard_append(link);self.root.update()
-                copied.configure(text='已复制，请在微信中打开')
-            except ValueError:messagebox.showerror('链接格式','请粘贴完整的微信公众号文章链接。',parent=dialog)
-        copied=self.button(dialog,'复制新链接',copy,primary=True,width=160)
-        copied.pack(anchor='e',padx=26,pady=17)
+                parsed = urlsplit(entry.get().strip())
+                if parsed.scheme != 'https' or parsed.hostname != 'mp.weixin.qq.com':
+                    raise ValueError()
+                parts = [(k, v) for k, v in parse_qsl(parsed.query) if k != '_download_reload']
+                parts.append(('_download_reload', str(time.time_ns())))
+                link = urlunsplit(parsed._replace(query=urlencode(parts), fragment=''))
+                self.root.clipboard_clear()
+                self.root.clipboard_append(link)
+                self.root.update()
+                dialog.destroy()
+                self.toast.show('已复制新链接，请在微信中打开', kind='success')
+            except ValueError:
+                messagebox.showerror('链接格式', '请粘贴完整的微信公众号文章链接。', parent=dialog)
 
-    def log(self,text):
-        if self.closed:return
-        def append():
-            self.messages.append(time.strftime('%H:%M')+'  '+str(text));self.messages=self.messages[-80:]
-            self.log_text.configure(state='normal');self.log_text.delete('1.0','end');self.log_text.insert('end','\n'.join(self.messages));self.log_text.configure(state='disabled');self.log_text.see('end')
+        btn_bar = ctk.CTkFrame(card, fg_color='transparent')
+        btn_bar.pack(side='bottom', fill='x', padx=22, pady=(12, 18))
+        self.button(btn_bar, '复制新链接', copy, primary=True, width=124, height=34, icon_name='clipboard', icon_size=14).pack(side='right')
+        self.button(btn_bar, '关闭', dialog.destroy, width=78, height=34).pack(side='right', padx=(0, 8))
+
+        dialog.bind('<Escape>', lambda _: dialog.destroy())
+        safe_grab_modal(dialog)
+
+    def log(self, text: str) -> None:
+        if self.closed:
+            return
+
+        def append() -> None:
+            line = time.strftime('%H:%M') + '  ' + str(text)
+            self.messages.append(line)
+            self.messages = self.messages[-80:]
+            self.latest_log_label.configure(text='最新动态：' + line)
+            self.log_text.configure(state='normal')
+            self.log_text.delete('1.0', 'end')
+            self.log_text.insert('end', '\n'.join(self.messages))
+            self.log_text.configure(state='disabled')
+            self.log_text.see('end')
+
         self.post(append)
 
-    def open_directory(self):
-        self.output_dir.mkdir(parents=True,exist_ok=True);subprocess.Popen(['open',str(self.output_dir)])
+    def open_directory(self) -> None:
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        open_local_path(self.output_dir)
 
-    def open_item(self,item):
-        directory=item.get('directory')
-        if directory and Path(directory).exists():subprocess.Popen(['open',directory])
-        else:messagebox.showinfo('文件不存在','文件可能已移动，请重新下载。',parent=self.root)
+    def open_item(self, item: dict[str, Any]) -> None:
+        directory = item.get('directory')
+        if directory and Path(directory).exists():
+            open_local_path(directory)
+        else:
+            self.toast.show('文件可能已移动或删除，请重新下载', kind='error')
 
-    def choose_directory(self):
-        selected=filedialog.askdirectory(initialdir=str(self.output_dir if self.output_dir.exists() else Path.home()),parent=self.root)
+    def choose_directory(self) -> None:
+        selected = filedialog.askdirectory(
+            initialdir=str(self.output_dir if self.output_dir.exists() else Path.home()),
+            parent=self.root,
+        )
         if selected:
-            self.output_dir=Path(selected);self.exports.output_dir=self.output_dir;self.engine.output=str(self.output_dir)
-            self.store.set_setting('output_dir',str(self.output_dir));self.settings_path.configure(text=str(self.output_dir));self.footer_path.configure(text='保存位置：'+str(self.output_dir))
+            self.output_dir = Path(selected)
+            self.exports.output_dir = self.output_dir
+            self.engine.output = str(self.output_dir)
+            self.store.set_setting('output_dir', str(self.output_dir))
+            self.settings_path.configure(text=str(self.output_dir))
+            self.footer_path.configure(text='保存位置：' + str(self.output_dir))
+            self.toast.show('已更新默认保存目录', kind='success')
 
-    def show_licenses(self):
-        text=(resource_dir()/'THIRD_PARTY_NOTICES.md').read_text()
-        messagebox.showinfo('第三方组件与许可',text,parent=self.root)
+    def show_licenses(self) -> None:
+        text = (resource_dir() / 'THIRD_PARTY_NOTICES.md').read_text(encoding='utf-8')
+        show_text_modal(self.root, '第三方组件与许可', text)
 
-    def close(self):
-        if self.closing:return
-        self.closing=True;self.exports.stopped.set();self.engine.state='正在完成当前文章并恢复网络设置…';self._update_connection()
-        self.connect_btn.configure(state='disabled');self.read_btn.configure(state='disabled');self.download_btn.configure(state='disabled')
-        def cleanup():
+    def close(self) -> None:
+        if self.closing:
+            return
+        self.closing = True
+        self._close_extras_popover()
+        self.exports.stopped.set()
+        self.engine.state = '正在完成当前文章并恢复网络设置…'
+        self._update_connection()
+        self.connect_btn.configure(state='disabled')
+        self.read_btn.configure(state='disabled')
+        self.download_btn.configure(state='disabled')
+
+        def cleanup() -> None:
             try:
-                self.exports.close();self.engine.close()
+                self.exports.close()
+                self.engine.close()
                 self.post(self._finish_close)
-            except Exception:
-                self.post(lambda:messagebox.showerror('退出未完成','请在设置中恢复连接后再退出。',parent=self.root))
-                self.post(lambda:setattr(self,'closing',False))
-        threading.Thread(target=cleanup,daemon=True).start()
+            except Exception as exc:
+                LOGGER.exception('退出清理未完成: %s', exc)
+                self.post(lambda: messagebox.showerror('退出未完成', '请在设置中恢复连接后再退出。', parent=self.root))
+                self.post(lambda: setattr(self, 'closing', False))
 
-    def _finish_close(self):
-        self.closed=True;self.root.destroy()
+        threading.Thread(target=cleanup, daemon=True).start()
+
+    def _finish_close(self) -> None:
+        self.closed = True
+        self.root.destroy()
 
 
-def query_active(app):return bool(app.search.get().strip() or app.status_filter!='all')
+def query_active(app: DesktopApp) -> bool:
+    """判断当前是否启用了搜索或状态筛选。"""
+    return bool(app.search.get().strip() or app.status_filter != 'all')
 
 
-def main():
+def main() -> None:
+    """桌面应用主入口。"""
     ctk.set_appearance_mode('Light')
     ctk.set_default_color_theme('green')
-    root=ctk.CTk()
-    app=DesktopApp(root)
+    root = ctk.CTk()
+    app = DesktopApp(root)
     try:
         root.mainloop()
     finally:
-        # Also covers a system Quit event that ends Tk without WM_DELETE_WINDOW.
+        # 覆盖 macOS 系统 Quit 事件未经过 WM_DELETE_WINDOW 的情况
         app.exports.close()
         app.engine.close()
 
 
-if __name__=='__main__':main()
+if __name__ == '__main__':
+    main()

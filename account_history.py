@@ -10,10 +10,15 @@ import json
 import os
 import re
 import time
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+try:
+    SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
+except ZoneInfoNotFoundError:
+    SHANGHAI_TZ = timezone(timedelta(hours=8))
 
 import requests
 from bs4 import BeautifulSoup
@@ -35,10 +40,19 @@ def capture_cached_session(biz, roots=None, max_bytes=32 * 1024 * 1024, max_file
     """
     if roots is None:
         home = Path.home()
-        roots = [home / "Library/Containers/com.tencent.xinWeChat/Data/Library/Caches",
-                 home / "Library/Containers/com.tencent.xinWeChat/Data/Library/WebKit",
-                 home / "Library/Caches/com.tencent.xinWeChat",
-                 home / "Library/Caches/com.tencent.flue.WeChatAppEx"]
+        if os.name == "nt":
+            appdata = Path(os.environ.get("APPDATA", home / "AppData/Roaming"))
+            local_appdata = Path(os.environ.get("LOCALAPPDATA", home / "AppData/Local"))
+            roots = [
+                appdata / "Tencent/WeChat/xweb",
+                appdata / "Tencent/WeChat/radium",
+                local_appdata / "Tencent/WeChat",
+            ]
+        else:
+            roots = [home / "Library/Containers/com.tencent.xinWeChat/Data/Library/Caches",
+                     home / "Library/Containers/com.tencent.xinWeChat/Data/Library/WebKit",
+                     home / "Library/Caches/com.tencent.xinWeChat",
+                     home / "Library/Caches/com.tencent.flue.WeChatAppEx"]
     deadline = time.monotonic() + 8
     candidates, visited = [], 0
     cutoff = time.time() - 3600
@@ -153,7 +167,7 @@ def identify_account(url, html_text=""):
 
 def timestamp_text(value):
     try:
-        return datetime.fromtimestamp(int(value), ZoneInfo("Asia/Shanghai")).isoformat()
+        return datetime.fromtimestamp(int(value), SHANGHAI_TZ).isoformat()
     except (TypeError, ValueError, OSError):
         return ""
 

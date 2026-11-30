@@ -10,10 +10,12 @@ tmp/
 # Local generated executable and private outputs
 assets/trust_certificate
 vendor/wechat_engine/mp_article_batch_downloader
+vendor/wechat_engine/mp_article_batch_downloader.exe
 backups/
 validation/
 research/
 *.zip
+*.dmg
 *.log
 .env
 .env.*

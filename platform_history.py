@@ -150,6 +150,8 @@ class PlatformHistoryClient:
         if not token.isdigit() or int(token) == 0:
             raise DownloadError("公众号后台登录结果缺少有效会话。")
         session = requests.Session()
+        # NOTE: 禁用系统代理继承，避免连接微信时请求绕回本机自签名抓包代理触发 SSL 校验失败。
+        session.trust_env = False
         session.headers.update({"User-Agent": USER_AGENT, "Accept": "application/json",
                                 "Referer": "https://mp.weixin.qq.com/"})
         for cookie in data.get("cookies", []):
