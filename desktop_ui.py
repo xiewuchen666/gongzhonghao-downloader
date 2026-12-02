@@ -7,9 +7,11 @@ import queue
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import tkinter as tk
+import webbrowser
 from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox
@@ -18,8 +20,17 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import customtkinter as ctk
 
+from app_version import APP_VERSION, GITHUB_RELEASES_PAGE
 from desktop_core import DownloadQueue, FORMATS, LibraryStore
 from downloader import DownloadError, format_article_stats
+from updater import (
+    ReleaseInfo,
+    UpdateError,
+    check_for_updates,
+    detect_install_target,
+    download_release_asset,
+    stage_and_launch_update,
+)
 from ui_kit import (
     BANNER_TEXT,
     BG,
@@ -413,7 +424,7 @@ class DesktopApp:
         footer.pack(side='bottom', fill='x', padx=28, pady=(0, 8))
         self.footer_path = self.label(footer, '保存位置：' + str(self.output_dir), size=11, color=MUTED)
         self.footer_path.pack(side='left')
-        self.label(footer, '2.5 · 纸感本机文章库', size=11, color=MUTED).pack(side='right')
+        self.label(footer, f'v{APP_VERSION} · 纸感本机文章库', size=11, color=MUTED).pack(side='right')
 
         self.content = ctk.CTkFrame(self.main, fg_color='transparent')
         self.content.pack(fill='both', expand=True, padx=28, pady=(16, 8))
@@ -1185,12 +1196,12 @@ class DesktopApp:
             justify='left',
         ).pack(anchor='w')
 
-        # 关于与许可卡片
+        # 关于、版本更新与许可卡片
         notice = ctk.CTkFrame(parent, fg_color=WHITE, corner_radius=11, border_width=1, border_color=LINE)
         notice.pack(fill='x', pady=(14, 0))
         notice_inner = ctk.CTkFrame(notice, fg_color='transparent')
         notice_inner.pack(fill='x', padx=24, pady=18)
-        self.label(notice_inner, '公众号下载助手 2.5', size=14, bold=True).pack(anchor='w')
+        self.label(notice_inner, f'公众号下载助手 v{APP_VERSION}', size=14, bold=True).pack(anchor='w')
         self.label(
             notice_inner,
             '文章正文、配图、文章数据与留言仅保存在本机，不上传云端。历史列表取决于微信当前可见内容和有效会话。',
@@ -1198,8 +1209,31 @@ class DesktopApp:
             color=MUTED,
             wraplength=720,
             justify='left',
-        ).pack(anchor='w', pady=(6, 12))
-        self.button(notice_inner, '第三方组件与许可', self.show_licenses, width=156, height=34).pack(anchor='w')
+        ).pack(anchor='w', pady=(6, 6))
+        self.settings_update_status = self.label(
+            notice_inner,
+            '点击「检测更新」可从 GitHub 获取最新版本并支持应用内更新。',
+            size=12,
+            color=MUTED,
+            wraplength=720,
+            justify='left',
+        )
+        self.settings_update_status.pack(anchor='w', pady=(0, 12))
+        self.update_checking = False
+        notice_btns = ctk.CTkFrame(notice_inner, fg_color='transparent')
+        notice_btns.pack(fill='x')
+        self.update_check_btn = self.button(
+            notice_btns,
+            '检测更新',
+            self.check_updates_interactive,
+            primary=True,
+            width=120,
+            height=34,
+            icon_name='refresh',
+            icon_size=13,
+        )
+        self.update_check_btn.pack(side='left', padx=(0, 10))
+        self.button(notice_btns, '第三方组件与许可', self.show_licenses, width=156, height=34).pack(side='left')
 
     def post(self, callback: Callable[[], None]) -> None:
         if not self.closed:
@@ -2293,6 +2327,197 @@ class DesktopApp:
     def show_licenses(self) -> None:
         text = (resource_dir() / 'THIRD_PARTY_NOTICES.md').read_text(encoding='utf-8')
         show_text_modal(self.root, '第三方组件与许可', text)
+
+    def check_updates_interactive(self) -> None:
+        if self.update_checking or self.closing:
+            return
+        self.update_checking = True
+        self.update_check_btn.configure(state='disabled', text='正在检测…')
+        self.settings_update_status.configure(text='正在连接 GitHub 检测最新版本…', text_color=MUTED)
+
+        def worker() -> None:
+            try:
+                info = check_for_updates(current_version=APP_VERSION)
+                self.post(lambda r=info: self._on_update_checked(r))
+            except Exception as exc:
+                msg = str(exc) if isinstance(exc, UpdateError) else f'检测更新失败：{exc}'
+                self.post(lambda m=msg: self._on_update_check_failed(m))
+
+        threading.Thread(target=worker, daemon=True, name='update-check').start()
+
+    def _on_update_check_failed(self, message: str) -> None:
+        self.update_checking = False
+        self.update_check_btn.configure(state='normal', text='检测更新')
+        self.settings_update_status.configure(text=message, text_color=DANGER)
+        self.toast.show('检测更新失败', kind='error')
+
+    def _on_update_checked(self, info: ReleaseInfo) -> None:
+        self.update_checking = False
+        self.update_check_btn.configure(state='normal', text='检测更新')
+        if not info.has_update:
+            self.settings_update_status.configure(
+                text=f'当前已是最新版本（v{info.current_version}）。',
+                text_color=GREEN,
+            )
+            self.toast.show(f'当前已是最新版本 v{info.current_version}', kind='success')
+            return
+        self.settings_update_status.configure(
+            text=f'发现新版本 v{info.latest_version}（当前 v{info.current_version}），点击「检测更新」可随时安装。',
+            text_color=GREEN,
+        )
+        self._show_update_dialog(info)
+
+    def _show_update_dialog(self, info: ReleaseInfo) -> None:
+        can_auto, blocked_reason, target_path = detect_install_target()
+        has_zip_asset = bool(info.asset_url and info.asset_name.lower().endswith('.zip'))
+        auto_ready = can_auto and has_zip_asset and target_path is not None
+
+        dialog = ctk.CTkToplevel(self.root)
+        dialog.title(f'发现新版本 v{info.latest_version}')
+        dialog.configure(fg_color=BG)
+        dialog.resizable(False, False)
+        dialog.transient(self.root)
+        style_window_titlebar(dialog)
+
+        frame = ctk.CTkFrame(dialog, fg_color=WHITE, corner_radius=12, border_width=1, border_color=LINE)
+        frame.pack(fill='both', expand=True, padx=18, pady=18)
+
+        header = ctk.CTkFrame(frame, fg_color='transparent')
+        header.pack(fill='x', padx=22, pady=(20, 8))
+        self.label(header, f'发现新版本 v{info.latest_version}', size=18, bold=True).pack(anchor='w')
+        size_mb = f' · 约 {info.asset_size / (1024 * 1024):.1f} MB' if info.asset_size > 0 else ''
+        self.label(
+            header,
+            f'当前版本 v{info.current_version}  →  最新版本 v{info.latest_version}{size_mb}',
+            size=12,
+            color=MUTED,
+        ).pack(anchor='w', pady=(4, 0))
+
+        notes_box = ctk.CTkTextbox(
+            frame,
+            height=190,
+            fg_color=SURFACE_SUBTLE,
+            text_color=INK,
+            border_width=1,
+            border_color=LINE,
+            corner_radius=8,
+            font=(FONT, 12),
+            wrap='word',
+        )
+        notes_box.pack(fill='both', expand=True, padx=22, pady=(6, 12))
+        notes_box.insert('1.0', info.notes or '本次发布包含问题修复与功能改进。')
+        notes_box.configure(state='disabled')
+
+        status_var_label = self.label(frame, '', size=12, color=MUTED, wraplength=440, justify='left')
+        status_var_label.pack(anchor='w', padx=22, pady=(0, 6))
+        if not auto_ready:
+            hint_text = blocked_reason if not can_auto else '当前发布未附带适用于本系统的自动更新压缩包，请前往 GitHub Releases 手动下载。'
+            status_var_label.configure(text=hint_text)
+
+        progress_bar = ctk.CTkProgressBar(frame, height=8, fg_color=LINE_SUBTLE, progress_color=GREEN)
+        progress_bar.set(0)
+
+        cancel_event = threading.Event()
+        downloading_flag = {'active': False}
+
+        btn_bar = ctk.CTkFrame(frame, fg_color='transparent')
+        btn_bar.pack(fill='x', padx=22, pady=(4, 18))
+
+        def open_release_page() -> None:
+            webbrowser.open(info.html_url or GITHUB_RELEASES_PAGE)
+
+        def on_dialog_close() -> None:
+            if downloading_flag['active']:
+                cancel_event.set()
+            dialog.destroy()
+
+        dialog.protocol('WM_DELETE_WINDOW', on_dialog_close)
+
+        later_btn = self.button(btn_bar, '稍后再说', on_dialog_close, width=96, height=34)
+        later_btn.pack(side='right')
+        web_btn = self.button(btn_bar, '前往发布页', open_release_page, primary=not auto_ready, width=116, height=34)
+        web_btn.pack(side='right', padx=(0, 10))
+
+        if auto_ready and target_path is not None:
+            install_btn_holder: dict[str, ctk.CTkButton] = {}
+
+            def start_download_and_install() -> None:
+                if downloading_flag['active']:
+                    return
+                if self.exports.busy:
+                    messagebox.showwarning('存在进行中的下载', '请先等待或暂停当前文章下载任务，再执行应用更新。', parent=dialog)
+                    return
+                downloading_flag['active'] = True
+                cancel_event.clear()
+                install_btn_holder['btn'].configure(state='disabled', text='正在下载…')
+                later_btn.configure(text='取消下载')
+                progress_bar.pack(fill='x', padx=22, pady=(0, 10), before=btn_bar)
+                status_var_label.configure(text='正在下载更新包…', text_color=MUTED)
+
+                def on_progress(done: int, total: int) -> None:
+                    def update_ui() -> None:
+                        if not dialog.winfo_exists():
+                            return
+                        if total > 0:
+                            ratio = min(1.0, done / total)
+                            progress_bar.set(ratio)
+                            status_var_label.configure(
+                                text=f'正在下载更新包… {done / (1024 * 1024):.1f} / {total / (1024 * 1024):.1f} MB ({int(ratio * 100)}%)'
+                            )
+                        else:
+                            status_var_label.configure(text=f'正在下载更新包… {done / (1024 * 1024):.1f} MB')
+                    self.post(update_ui)
+
+                def download_worker() -> None:
+                    try:
+                        dl_dir = Path(tempfile.mkdtemp(prefix='wx_update_dl_'))
+                        archive = download_release_asset(
+                            info,
+                            dl_dir,
+                            progress_callback=on_progress,
+                            cancel_event=cancel_event,
+                        )
+                        self.post(lambda: dialog.winfo_exists() and status_var_label.configure(text='下载完成，正在解压并准备重启安装…', text_color=GREEN))
+                        stage_and_launch_update(archive, target_path)
+
+                        def finish_and_relaunch() -> None:
+                            downloading_flag['active'] = False
+                            if dialog.winfo_exists():
+                                dialog.destroy()
+                            self.toast.show('更新已就绪，正在重启应用…', kind='success')
+                            self.close()
+
+                        self.post(finish_and_relaunch)
+                    except Exception as exc:
+                        err = str(exc) if isinstance(exc, UpdateError) else f'更新失败：{exc}'
+
+                        def show_err() -> None:
+                            downloading_flag['active'] = False
+                            if not dialog.winfo_exists():
+                                return
+                            install_btn_holder['btn'].configure(state='normal', text='重新下载并更新')
+                            later_btn.configure(text='关闭')
+                            status_var_label.configure(text=err, text_color=DANGER)
+
+                        self.post(show_err)
+
+                threading.Thread(target=download_worker, daemon=True, name='update-download').start()
+
+            install_btn = self.button(
+                btn_bar,
+                '立即下载并更新',
+                start_download_and_install,
+                primary=True,
+                width=142,
+                height=34,
+                icon_name='download',
+                icon_size=14,
+            )
+            install_btn.pack(side='left')
+            install_btn_holder['btn'] = install_btn
+
+        center_modal(dialog, self.root, 520, 430)
+        safe_grab_modal(dialog)
 
     def close(self) -> None:
         if self.closing:

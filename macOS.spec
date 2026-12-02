@@ -1,8 +1,13 @@
 # Build on macOS. PyInstaller packages the current interpreter architecture.
 from pathlib import Path
+import sys
 from PyInstaller.utils.hooks import collect_data_files
 
 project = Path(SPECPATH)
+if str(project) not in sys.path:
+    sys.path.insert(0, str(project))
+from app_version import APP_VERSION, BUILD_NUMBER
+
 a = Analysis(
     [str(project / 'app.py')],
     pathex=[str(project)],
@@ -14,7 +19,7 @@ a = Analysis(
         (str(project / 'THIRD_PARTY_NOTICES.md'), '.'),
         (str(project / 'vendor/wechat_engine/LICENSE'), 'vendor/wechat_engine'),
     ],
-    hiddenimports=['ui_kit', 'openpyxl', 'et_xmlfile'],
+    hiddenimports=['ui_kit', 'app_version', 'updater', 'openpyxl', 'et_xmlfile'],
     hookspath=[],
     runtime_hooks=[],
     excludes=[],
@@ -34,8 +39,8 @@ app = BUNDLE(
     bundle_identifier='com.wechatdownloader.macos',
     info_plist={
         'CFBundleDisplayName': '公众号下载助手',
-        'CFBundleShortVersionString': '2.5.0',
-        'CFBundleVersion': '6',
+        'CFBundleShortVersionString': APP_VERSION,
+        'CFBundleVersion': BUILD_NUMBER,
         'NSHighResolutionCapable': True,
     },
 )

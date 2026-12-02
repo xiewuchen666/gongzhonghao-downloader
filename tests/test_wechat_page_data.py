@@ -56,6 +56,46 @@ class PageDataTests(unittest.TestCase):
         self.assertEqual(len(article['image_items']), 1)
         self.assertIn('完整贴图说明', article['content_html'])
 
+    def test_type8_picture_post_extracts_content_noencode_and_cleans_topic_links(self):
+        source = """<script>window.cgiDataNew = {
+        item_show_type: '8' * 1,
+        title: '贴图测试',
+        nick_name: '测试号',
+        create_time: '2026-12-01 13:47',
+        picture_page_info_list: [{cdn_url: 'https://mmbiz.qpic.cn/example/0?wx_fmt=png'}],
+        content_noencode: '第一段贴图文案，保留符号 < > &。\\x0a\\x0a第二段文案。\\x0a\\x0a<a class="wx_topic_link" topic-id="abc">#温暖日常</a>\\x0a<a class="wx_topic_link">#亲情</a>',
+        desc: '已转义副本',
+        desc_empty: false
+        };</script>"""
+        client = WechatDownloader()
+        self.addCleanup(client.session.close)
+        article = client.parse_article(URL, source)
+        self.assertEqual(len(article['image_items']), 1)
+        text = ArticleExporter().build_plain_text(article)
+        self.assertIn('第一段贴图文案，保留符号 < > &。', text)
+        self.assertIn('第二段文案。', text)
+        self.assertIn('#温暖日常', text)
+        self.assertIn('#亲情', text)
+        self.assertNotIn('wx_topic_link', text)
+        self.assertNotIn('<a ', article['content_html'])
+
+    def test_type8_picture_post_falls_back_to_unescaped_desc_when_noencode_missing(self):
+        source = """<script>window.cgiDataNew = {
+        item_show_type: '8' * 1,
+        title: '贴图兜底',
+        nick_name: '测试号',
+        picture_page_info_list: [{cdn_url: 'https://mmbiz.qpic.cn/example/0?wx_fmt=jpg'}],
+        desc: '兜底贴图文案\\x0a&lt;a class=&quot;wx_topic_link&quot;&gt;#标签&lt;/a&gt;',
+        desc_empty: false
+        };</script>"""
+        client = WechatDownloader()
+        self.addCleanup(client.session.close)
+        article = client.parse_article(URL, source)
+        text = ArticleExporter().build_plain_text(article)
+        self.assertIn('兜底贴图文案', text)
+        self.assertIn('#标签', text)
+        self.assertNotIn('wx_topic_link', text)
+
 
 if __name__ == '__main__':
     unittest.main()

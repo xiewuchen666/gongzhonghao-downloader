@@ -45,6 +45,29 @@ _WINDOWS_RESERVED_NAMES = {
 }
 
 
+def _clean_picture_caption(raw_caption: str, unescape_first: bool = False) -> str:
+    """清理贴图消息文案：保留正文与话题文本，去掉微信话题 <a> 标签包装。"""
+    text = str(raw_caption or "")
+    if unescape_first:
+        text = html.unescape(text)
+    text = re.sub(r"<br\s*/?>", "\n", text, flags=re.IGNORECASE)
+    text = re.sub(r"<a\b[^>]*>(.*?)</a>", r"\1", text, flags=re.IGNORECASE | re.DOTALL)
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    return text.strip()
+
+
+def _render_caption_html(caption: str) -> str:
+    """将纯文本贴图文案转为分段 HTML，确保 TXT/Markdown/HTML/PDF 均正常排版。"""
+    cleaned = str(caption or "").strip()
+    if not cleaned:
+        return ""
+    blocks = [part.strip() for part in re.split(r"\n{2,}", cleaned) if part.strip()]
+    return "".join(
+        "<p>" + html.escape(block).replace("\n", "<br>") + "</p>"
+        for block in blocks
+    )
+
+
 class DownloadError(Exception):
     pass
 
@@ -248,19 +271,29 @@ class WechatDownloader:
             if isinstance(picture_data, dict):
                 break
         if not picture_data and data.get("picture_page_info_list"):
-            picture_data = {"list": data["picture_page_info_list"], "desc": text_info.get("content", "")}
+            item_show_type = str(data.get("item_show_type") if data.get("item_show_type") is not None else "")
+            real_show_type = str(data.get("real_item_show_type") if data.get("real_item_show_type") is not None else "")
+            is_picture_post = item_show_type == "8" or real_show_type == "8"
+            caption_text = ""
+            if text_info.get("content"):
+                caption_text = _clean_picture_caption(text_info["content"], unescape_first=True)
+            elif data.get("content_noencode"):
+                caption_text = _clean_picture_caption(data["content_noencode"], unescape_first=False)
+            elif is_picture_post and not data.get("desc_empty") and data.get("desc"):
+                caption_text = _clean_picture_caption(data["desc"], unescape_first=True)
+            picture_data = {"list": data["picture_page_info_list"], "desc": caption_text}
         # Ordinary articles also carry picture_page_info_list. It is only a
         # fallback: replacing a real body here discards all article paragraphs.
         if root is None and isinstance(picture_data, dict) and picture_data.get("list"):
-            caption = picture_data.get("desc", "")
+            caption = _clean_picture_caption(picture_data.get("desc", ""), unescape_first=False)
             if not caption:
                 desc_match = re.search(r'''(?:var\s+)?msg_desc\s*=\s*((?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'))''', html_text)
                 if desc_match:
                     try:
-                        caption = ast.literal_eval(desc_match.group(1))
+                        caption = _clean_picture_caption(ast.literal_eval(desc_match.group(1)), unescape_first=True)
                     except (ValueError, SyntaxError):
                         pass
-            markup = '<div id="js_content">' + html.escape(str(caption)).replace("\n", "<br>")
+            markup = '<div id="js_content">' + _render_caption_html(caption)
             for picture in picture_data["list"]:
                 if not isinstance(picture, dict):
                     continue
