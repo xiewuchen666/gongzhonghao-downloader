@@ -35,8 +35,8 @@ class PageDataTests(unittest.TestCase):
         self.assertEqual(assigned_string("window.nickname === '错误匹配';", 'nickname'), '')
 
     def test_data_literals_support_template_not_code(self):
-        value = LiteralReader("{a: '9' * 1, b: [false, null, '中文\\x0a第二行',], c: '',}").value()
-        self.assertEqual(value, {'a': 9, 'b': [False, None, '中文\n第二行'], 'c': ''})
+        value = LiteralReader("{a: '9' * 1, b: [false, null, '中文\\x0a第二行',], c: '', d: 'LINK_TYPE_MP_APPMSG' * 1, e: 'BAD' * 1 || 'fallback',}").value()
+        self.assertEqual(value, {'a': 9, 'b': [False, None, '中文\n第二行'], 'c': '', 'd': None, 'e': 'fallback'})
         for source in ["fetch('https://example.com')", "{a: doSomething()}", "{a: '9' * 2}"]:
             with self.assertRaises(ValueError):
                 LiteralReader(source).value()

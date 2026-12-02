@@ -99,9 +99,14 @@ class LiteralReader:
         if self.take("*"):
             if not self.take("1"):
                 raise ValueError("only template numeric conversion is allowed")
-            result = float(result or 0)
-            if result.is_integer():
-                result = int(result)
+            try:
+                result = float(result or 0)
+            except (ValueError, TypeError):
+                # JS evaluates non-numeric `'ENUM' * 1` to NaN (falsy), without failing.
+                result = None
+            else:
+                if result.is_integer():
+                    result = int(result)
         if self.take("||"):
             fallback = self.value(depth + 1)
             result = result or fallback
