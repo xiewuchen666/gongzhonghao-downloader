@@ -1213,18 +1213,26 @@ class DesktopApp:
             self.log_toggle_btn.configure(text='展开日志 ▾')
 
     def _build_settings(self, parent: ctk.CTkFrame) -> None:
-        self.label(parent, '设置', size=26, bold=True).pack(anchor='w', pady=(0, 18))
+        self.label(parent, '设置', size=26, bold=True).pack(anchor='w', pady=(0, 14))
 
-        card = ctk.CTkFrame(parent, fg_color=WHITE, corner_radius=11, border_width=1, border_color=LINE)
-        card.pack(fill='x')
+        scroll = ctk.CTkScrollableFrame(
+            parent,
+            fg_color='transparent',
+            scrollbar_button_color='#D1D7CF',
+            scrollbar_button_hover_color='#B2BBB0',
+        )
+        scroll.pack(fill='both', expand=True)
+
+        card = ctk.CTkFrame(scroll, fg_color=WHITE, corner_radius=11, border_width=1, border_color=LINE)
+        card.pack(fill='x', padx=(0, 4))
 
         # 保存位置区
         dir_row = ctk.CTkFrame(card, fg_color='transparent')
-        dir_row.pack(fill='x', padx=24, pady=20)
+        dir_row.pack(fill='x', padx=24, pady=18)
         dir_info = ctk.CTkFrame(dir_row, fg_color='transparent')
         dir_info.pack(side='left', fill='x', expand=True)
         self.label(dir_info, '保存位置', size=15, bold=True).pack(anchor='w')
-        self.settings_path = self.label(dir_info, str(self.output_dir), size=12, color=MUTED, anchor='w', wraplength=540)
+        self.settings_path = self.label(dir_info, str(self.output_dir), size=12, color=MUTED, anchor='w', wraplength=440)
         self.settings_path.pack(anchor='w', pady=(5, 0))
         self.button(dir_row, '更换目录', self.choose_directory, width=116, height=34, icon_name='folder', icon_size=14).pack(side='right')
 
@@ -1232,9 +1240,9 @@ class DesktopApp:
 
         # 微信连接区
         conn_section = ctk.CTkFrame(card, fg_color='transparent')
-        conn_section.pack(fill='x', padx=24, pady=20)
+        conn_section.pack(fill='x', padx=24, pady=18)
         self.label(conn_section, '微信连接与本机代理', size=15, bold=True).pack(anchor='w')
-        self.settings_connection = self.label(conn_section, '正在检查连接…', size=12, color=MUTED, wraplength=700, justify='left')
+        self.settings_connection = self.label(conn_section, '正在检查连接…', size=12, color=MUTED, wraplength=540, justify='left')
         self.settings_connection.pack(anchor='w', pady=(6, 12))
         btn_row = ctk.CTkFrame(conn_section, fg_color='transparent')
         btn_row.pack(fill='x', pady=(0, 12))
@@ -1245,13 +1253,13 @@ class DesktopApp:
             '连接期间使用本机代理；断开或退出会自动恢复连接前的网络设置。首次连接需要确认本机证书。',
             size=11,
             color=MUTED,
-            wraplength=720,
+            wraplength=540,
             justify='left',
         ).pack(anchor='w')
 
         # 关于、版本更新与许可卡片
-        notice = ctk.CTkFrame(parent, fg_color=WHITE, corner_radius=11, border_width=1, border_color=LINE)
-        notice.pack(fill='x', pady=(14, 0))
+        notice = ctk.CTkFrame(scroll, fg_color=WHITE, corner_radius=11, border_width=1, border_color=LINE)
+        notice.pack(fill='x', pady=(14, 6), padx=(0, 4))
         notice_inner = ctk.CTkFrame(notice, fg_color='transparent')
         notice_inner.pack(fill='x', padx=24, pady=18)
         self.label(notice_inner, f'公众号下载助手 v{APP_VERSION}', size=14, bold=True).pack(anchor='w')
@@ -1260,7 +1268,7 @@ class DesktopApp:
             '文章正文、配图、文章数据与留言仅保存在本机，不上传云端。历史列表取决于微信当前可见内容和有效会话。',
             size=12,
             color=MUTED,
-            wraplength=720,
+            wraplength=540,
             justify='left',
         ).pack(anchor='w', pady=(6, 6))
         self.settings_update_status = self.label(
@@ -1268,7 +1276,7 @@ class DesktopApp:
             '点击「检测更新」可从 GitHub 获取最新版本并支持应用内更新。',
             size=12,
             color=MUTED,
-            wraplength=720,
+            wraplength=540,
             justify='left',
         )
         self.settings_update_status.pack(anchor='w', pady=(0, 12))
@@ -2786,7 +2794,7 @@ class DesktopApp:
             install_btn.pack(side='left')
             install_btn_holder['btn'] = install_btn
 
-        center_modal(dialog, self.root, 500, 220 if auto_ready else 245)
+        center_modal(self.root, dialog, 500, 220 if auto_ready else 245)
         dialog.deiconify()
         safe_grab_modal(dialog)
 
