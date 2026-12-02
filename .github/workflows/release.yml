@@ -12,7 +12,7 @@ permissions:
 jobs:
   build-macos:
     name: Build macOS (Apple Silicon)
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -26,6 +26,7 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version: '1.23'
+          cache-dependency-path: vendor/wechat_engine/source/mp_article_downloader_src/go.sum
 
       - name: Verify Tkinter availability
         run: python -c "import tkinter; print(tkinter.TkVersion)"
@@ -73,6 +74,8 @@ jobs:
   build-windows:
     name: Build Windows (x64)
     runs-on: windows-latest
+    env:
+      PYTHONUTF8: '1'
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -86,6 +89,7 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version: '1.23'
+          cache-dependency-path: vendor/wechat_engine/source/mp_article_downloader_src/go.sum
 
       - name: Install build dependencies
         shell: pwsh
