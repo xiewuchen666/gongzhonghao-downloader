@@ -416,11 +416,11 @@ def show_confirm_modal(
     """
     result = {'confirmed': False}
     dialog = ctk.CTkToplevel(parent)
+    dialog.withdraw()
     dialog.title(title)
     dialog.transient(parent)
     dialog.resizable(False, False)
     dialog.configure(fg_color=BG)
-    center_modal(parent, dialog, 440, 215)
 
     card = ctk.CTkFrame(dialog, fg_color=WHITE, corner_radius=12, border_width=1, border_color=LINE)
     card.pack(fill='both', expand=True, padx=16, pady=16)
@@ -441,12 +441,19 @@ def show_confirm_modal(
     actions = ctk.CTkFrame(card, fg_color='transparent')
     actions.pack(side='bottom', fill='x', padx=20, pady=(0, 16))
 
-    def on_confirm() -> None:
-        result['confirmed'] = True
+    def _close_dialog() -> None:
+        try:
+            dialog.grab_release()
+        except tk.TclError:
+            pass
         dialog.destroy()
 
+    def on_confirm() -> None:
+        result['confirmed'] = True
+        _close_dialog()
+
     def on_cancel() -> None:
-        dialog.destroy()
+        _close_dialog()
 
     ctk.CTkButton(
         actions,
@@ -478,6 +485,8 @@ def show_confirm_modal(
 
     dialog.bind('<Escape>', lambda _: on_cancel())
     dialog.protocol('WM_DELETE_WINDOW', on_cancel)
+    center_modal(parent, dialog, 440, 215)
+    dialog.deiconify()
     safe_grab_modal(dialog)
     parent.wait_window(dialog)
     return result['confirmed']
@@ -486,10 +495,10 @@ def show_confirm_modal(
 def show_text_modal(parent: tk.Misc, title: str, content: str) -> None:
     """纸感浅色风格的长文本阅读弹窗（如第三方组件与许可）。"""
     dialog = ctk.CTkToplevel(parent)
+    dialog.withdraw()
     dialog.title(title)
     dialog.transient(parent)
     dialog.configure(fg_color=BG)
-    center_modal(parent, dialog, 620, 440)
 
     header = ctk.CTkFrame(dialog, fg_color='transparent')
     header.pack(fill='x', padx=22, pady=(18, 10))
@@ -524,4 +533,6 @@ def show_text_modal(parent: tk.Misc, title: str, content: str) -> None:
     ).pack(anchor='e', padx=22, pady=(0, 18))
 
     dialog.bind('<Escape>', lambda _: dialog.destroy())
+    center_modal(parent, dialog, 620, 440)
+    dialog.deiconify()
     safe_grab_modal(dialog)

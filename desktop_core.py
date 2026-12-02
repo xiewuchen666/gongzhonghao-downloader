@@ -86,13 +86,21 @@ class LibraryStore:
 
     def delete_account(self, biz, remove_articles=True):
         """从本地文章库移除公众号及其文章索引（保留磁盘上已下载的文件）。"""
+        self.delete_accounts([biz], remove_articles=remove_articles)
+
+    def delete_accounts(self, bizs, remove_articles=True):
+        """批量从本地文章库移除多个公众号及其文章索引（仅写盘一次，保留磁盘文件）。"""
+        targets = {str(b) for b in (bizs or ()) if b}
+        if not targets:
+            return
         with self.lock:
-            self.data['accounts'].pop(biz, None)
+            for biz in targets:
+                self.data['accounts'].pop(biz, None)
             if remove_articles:
                 self.data['articles'] = {
-                    aid: item for aid, item in self.data['articles'].items() if item.get('biz') != biz
+                    aid: item for aid, item in self.data['articles'].items() if item.get('biz') not in targets
                 }
-            if self.data['settings'].get('selected_biz') == biz:
+            if self.data['settings'].get('selected_biz') in targets:
                 self.data['settings'].pop('selected_biz', None)
             self.save()
 

@@ -220,6 +220,27 @@ class DesktopTests(unittest.TestCase):
             self.assertNotIn('MzTest==', remaining)
             self.assertIn('MzKeep==', remaining)
 
+    def test_delete_accounts_batch_removes_multiple_and_keeps_others(self):
+        self.store.sync_accounts([
+            {'biz': 'MzA==', 'nickname': '公众号A'},
+            {'biz': 'MzB==', 'nickname': '公众号B'},
+            {'biz': 'MzC==', 'nickname': '公众号C'},
+        ])
+        self.store.merge('MzA==', [{'url': 'https://mp.weixin.qq.com/s/a1', 'title': 'A1', 'published': 1}])
+        self.store.merge('MzB==', [{'url': 'https://mp.weixin.qq.com/s/b1', 'title': 'B1', 'published': 2}])
+        self.store.merge('MzC==', [{'url': 'https://mp.weixin.qq.com/s/c1', 'title': 'C1', 'published': 3}])
+        self.store.set_setting('selected_biz', 'MzA==')
+
+        self.store.delete_accounts(['MzA==', 'MzB=='], remove_articles=True)
+        remaining_bizs = {a['biz'] for a in self.store.accounts()}
+        self.assertNotIn('MzA==', remaining_bizs)
+        self.assertNotIn('MzB==', remaining_bizs)
+        self.assertIn('MzC==', remaining_bizs)
+        self.assertEqual(self.store.articles('MzA=='), [])
+        self.assertEqual(self.store.articles('MzB=='), [])
+        self.assertEqual(len(self.store.articles('MzC==')), 1)
+        self.assertIsNone(self.store.settings().get('selected_biz'))
+
 
 class EngineTests(unittest.TestCase):
     def test_api_ready_does_not_announce_connection_before_proxy_activation(self):

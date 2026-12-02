@@ -191,6 +191,7 @@ class DesktopApp:
 
         self.selected_biz: Optional[str] = None
         self.view = 'library'
+        self._active_view: Optional[str] = None
         self.selected_ids: set[str] = set()
         self.status_filter = 'all'
         self.page = 1
@@ -198,6 +199,10 @@ class DesktopApp:
         self.account_signature: Any = None
         self.table_signature: Any = None
         self.download_signature: Any = None
+        self._pager_signature: Any = None
+        self._account_row_widgets: dict[str, dict[str, Any]] = {}
+        self.account_batch_mode = False
+        self.batch_account_bizs: set[str] = set()
         self.scan_state: dict[str, Any] = {}
         self.scan_states: dict[str, dict[str, Any]] = {}
         self.operation_busy = False
@@ -362,6 +367,50 @@ class DesktopApp:
             hover_color=SIDE_HOVER,
             command=self.connection_guide,
         ).pack(side='right')
+        self.account_manage_btn = ctk.CTkButton(
+            account_heading,
+            text='管理',
+            width=40,
+            height=24,
+            corner_radius=6,
+            fg_color='transparent',
+            hover_color=SIDE_HOVER,
+            text_color=SIDE_MUTED,
+            font=(FONT, 11),
+            command=self.toggle_account_batch_mode,
+        )
+        self.account_manage_btn.pack(side='right', padx=(0, 4))
+
+        # 批量删除公众号操作栏（仅在点击「管理」后显示）
+        self.account_batch_bar = ctk.CTkFrame(side, fg_color='#1B3A2F', corner_radius=8, height=34)
+        self.account_batch_bar.pack_propagate(False)
+        self.account_batch_select_all_btn = ctk.CTkButton(
+            self.account_batch_bar,
+            text='全选',
+            width=60,
+            height=24,
+            corner_radius=6,
+            fg_color='transparent',
+            hover_color=SIDE_HOVER,
+            text_color=SIDE_TEXT,
+            font=(FONT, 11),
+            command=self.toggle_select_all_accounts,
+        )
+        self.account_batch_select_all_btn.pack(side='left', padx=(6, 0), pady=5)
+        self.account_batch_delete_btn = ctk.CTkButton(
+            self.account_batch_bar,
+            text='删除 (0)',
+            width=78,
+            height=24,
+            corner_radius=6,
+            fg_color='#354F44',
+            hover_color='#9E3D2E',
+            text_color=SIDE_MUTED,
+            font=(FONT, 11, 'bold'),
+            state='disabled',
+            command=self.delete_selected_accounts,
+        )
+        self.account_batch_delete_btn.pack(side='right', padx=(0, 6), pady=5)
 
         # 先固定底部设置入口，再放可伸缩公众号列表，避免窗口压矮时遮盖“设置”。
         self.label(side, '本地保存 · 随时阅读', size=11, color=SIDE_MUTED).pack(side='bottom', pady=(8, 16))
@@ -426,12 +475,16 @@ class DesktopApp:
         self.footer_path.pack(side='left')
         self.label(footer, f'v{APP_VERSION} · 纸感本机文章库', size=11, color=MUTED).pack(side='right')
 
-        self.content = ctk.CTkFrame(self.main, fg_color='transparent')
+        # 使用固定 grid(0, 0) + tkraise() 切换页面，避免 pack_forget/pack 引起整页卸载闪屏
+        self.content = ctk.CTkFrame(self.main, fg_color=BG, corner_radius=0)
         self.content.pack(fill='both', expand=True, padx=28, pady=(16, 8))
-        self.pages = {
-            key: ctk.CTkFrame(self.content, fg_color='transparent')
-            for key in ('library', 'links', 'downloads', 'settings')
-        }
+        self.content.grid_rowconfigure(0, weight=1)
+        self.content.grid_columnconfigure(0, weight=1)
+        self.pages = {}
+        for key in ('library', 'links', 'downloads', 'settings'):
+            page = ctk.CTkFrame(self.content, fg_color=BG, corner_radius=0)
+            page.grid(row=0, column=0, sticky='nsew')
+            self.pages[key] = page
         self._build_library(self.pages['library'])
         self._build_links(self.pages['links'])
         self._build_downloads(self.pages['downloads'])
@@ -1352,16 +1405,132 @@ class DesktopApp:
         else:
             self.downloads_badge.pack_forget()
 
+    def _update_account_batch_bar(self, accounts: Optional[list[dict[str, Any]]] = None) -> None:
+        if accounts is None:
+            accounts = self.store.accounts()
+        valid_bizs = {a['biz'] for a in accounts}
+        self.batch_account_bizs.intersection_update(valid_bizs)
+        if not accounts and self.account_batch_mode:
+            self.account_batch_mode = False
+            self.batch_account_bizs.clear()
+
+        if accounts:
+            self.account_manage_btn.configure(
+                state='normal',
+                text='完成' if self.account_batch_mode else '管理',
+                text_color=SIDE_TEXT if self.account_batch_mode else SIDE_MUTED,
+                fg_color=SIDE_ACTIVE if self.account_batch_mode else 'transparent',
+            )
+        else:
+            self.account_manage_btn.configure(
+                state='disabled',
+                text='管理',
+                text_color='#5C7468',
+                fg_color='transparent',
+            )
+
+        if self.account_batch_mode:
+            if not self.account_batch_bar.winfo_ismapped():
+                self.account_batch_bar.pack(fill='x', padx=14, pady=(8, 0), before=self.account_box)
+            total = len(accounts)
+            selected_cnt = len(self.batch_account_bizs)
+            all_selected = total > 0 and selected_cnt == total
+            self.account_batch_select_all_btn.configure(text='取消全选' if all_selected else '全选')
+            if selected_cnt > 0:
+                self.account_batch_delete_btn.configure(
+                    text=f'删除 ({selected_cnt})',
+                    state='normal',
+                    fg_color=DANGER,
+                    text_color='white',
+                )
+            else:
+                self.account_batch_delete_btn.configure(
+                    text='删除 (0)',
+                    state='disabled',
+                    fg_color='#354F44',
+                    text_color=SIDE_MUTED,
+                )
+        elif self.account_batch_bar.winfo_ismapped():
+            self.account_batch_bar.pack_forget()
+
+    def _sync_account_row_styles(self) -> None:
+        """原地更新侧栏公众号行的选中/勾选高亮，避免销毁重建导致闪屏。"""
+        for biz, widgets in self._account_row_widgets.items():
+            row = widgets['row']
+            name_lbl = widgets['name_lbl']
+            if self.account_batch_mode:
+                checked = biz in self.batch_account_bizs
+                row.configure(fg_color=SIDE_ACTIVE if checked else 'transparent')
+                name_lbl.configure(font=(FONT, 13, 'bold' if checked else 'normal'))
+                cb_var = widgets.get('cb_var')
+                if cb_var is not None and cb_var.get() != checked:
+                    cb_var.set(checked)
+            else:
+                is_selected = biz == self.selected_biz
+                row.configure(fg_color=SIDE_ACTIVE if is_selected else 'transparent')
+                name_lbl.configure(font=(FONT, 13, 'bold' if is_selected else 'normal'))
+
+    def toggle_account_batch_mode(self) -> None:
+        accounts = self.store.accounts()
+        if not accounts and not self.account_batch_mode:
+            self.toast.show('当前没有可管理的公众号', kind='info')
+            return
+        self.account_batch_mode = not self.account_batch_mode
+        self.batch_account_bizs.clear()
+        self.account_signature = None
+        self._render_accounts()
+
+    def toggle_account_batch_item(self, biz: str, checked: Optional[bool] = None) -> None:
+        if not self.account_batch_mode:
+            return
+        want = (biz not in self.batch_account_bizs) if checked is None else bool(checked)
+        if want:
+            self.batch_account_bizs.add(biz)
+        else:
+            self.batch_account_bizs.discard(biz)
+        self._sync_account_row_styles()
+        self._update_account_batch_bar()
+
+    def toggle_select_all_accounts(self) -> None:
+        accounts = self.store.accounts()
+        all_bizs = {a['biz'] for a in accounts}
+        if all_bizs and len(self.batch_account_bizs) == len(all_bizs):
+            self.batch_account_bizs.clear()
+        else:
+            self.batch_account_bizs = set(all_bizs)
+        self._sync_account_row_styles()
+        self._update_account_batch_bar(accounts)
+
     def _render_accounts(self) -> None:
         accounts = self.store.accounts()
         counts_map = {a['biz']: len(self.store.articles(a['biz'])) for a in accounts}
-        signature = tuple(
-            (a['biz'], a['name'], a.get('effective'), counts_map[a['biz']], a['biz'] == self.selected_biz)
-            for a in accounts
+        auto_pick_biz: Optional[str] = None
+        if not self.selected_biz and accounts:
+            saved = self.store.settings().get('selected_biz')
+            preferred = next((a for a in accounts if a['biz'] == saved), None)
+            if preferred is None:
+                preferred = max(accounts, key=lambda a: counts_map[a['biz']])
+            auto_pick_biz = preferred['biz']
+            self.selected_biz = auto_pick_biz
+            self.store.set_setting('selected_biz', auto_pick_biz)
+            self.scan_state = self.scan_states.get(auto_pick_biz, {})
+
+        self._update_account_batch_bar(accounts)
+
+        # 签名只包含结构性数据（模式/列表/名称/数量），切换选中项走原地高亮，避免整栏重建闪烁
+        signature = (
+            self.account_batch_mode,
+            tuple((a['biz'], a['name'], a.get('effective'), counts_map[a['biz']]) for a in accounts),
         )
         if signature == self.account_signature:
+            self._sync_account_row_styles()
+            if auto_pick_biz:
+                self.table_signature = None
+                self._render_rows()
+                self.root.after(10, self._refresh_once)
             return
         self.account_signature = signature
+        self._account_row_widgets.clear()
 
         for child in self.account_box.winfo_children():
             child.destroy()
@@ -1377,77 +1546,171 @@ class DesktopApp:
 
         for account in accounts:
             biz = account['biz']
-            is_selected = biz == self.selected_biz
             count_val = counts_map[biz]
-            base_bg = SIDE_ACTIVE if is_selected else 'transparent'
+            is_active = (biz in self.batch_account_bizs) if self.account_batch_mode else (biz == self.selected_biz)
+            base_bg = SIDE_ACTIVE if is_active else 'transparent'
 
             row = ctk.CTkFrame(self.account_box, fg_color=base_bg, corner_radius=8, height=38, cursor='hand2')
             row.pack(fill='x', pady=2, padx=2)
             row.pack_propagate(False)
 
-            avatar_lbl = ctk.CTkLabel(row, text='', image=self.icons.avatar(biz, account['name'], 22))
-            avatar_lbl.pack(side='left', padx=(9, 8))
+            cb_var: Optional[tk.BooleanVar] = None
+            if self.account_batch_mode:
+                cb_var = tk.BooleanVar(value=is_active)
+                cb = ctk.CTkCheckBox(
+                    row,
+                    text='',
+                    variable=cb_var,
+                    width=20,
+                    checkbox_width=16,
+                    checkbox_height=16,
+                    corner_radius=4,
+                    fg_color=GREEN,
+                    hover_color=GREEN_HOVER,
+                    border_color=SIDE_MUTED,
+                    command=lambda b=biz, v=cb_var: self.toggle_account_batch_item(b, v.get()),
+                )
+                cb.pack(side='left', padx=(8, 4))
+                avatar_pad = (2, 7)
+                max_chars = 7
+            else:
+                avatar_pad = (9, 8)
+                max_chars = 9
 
-            display_name = account['name'][:9] + ('…' if len(account['name']) > 9 else '')
+            avatar_lbl = ctk.CTkLabel(row, text='', image=self.icons.avatar(biz, account['name'], 22))
+            avatar_lbl.pack(side='left', padx=avatar_pad)
+
+            display_name = account['name'][:max_chars] + ('…' if len(account['name']) > max_chars else '')
             name_lbl = self.label(
                 row,
                 display_name,
                 size=13,
                 color=SIDE_TEXT,
-                bold=is_selected,
+                bold=is_active,
                 anchor='w',
             )
             name_lbl.pack(side='left', fill='x', expand=True)
 
-            # 默认显示文章总数，Hover 时切换为柔和的移除按钮
+            # 默认显示文章总数，普通模式下 Hover 时切换为柔和的移除按钮
             count_lbl = self.label(row, str(count_val) if count_val else '', size=11, color=SIDE_MUTED)
             count_lbl.pack(side='right', padx=(4, 10))
 
-            del_btn = ctk.CTkButton(
-                row,
-                text='',
-                image=self.icons.get('close', SIDE_MUTED, 11),
-                width=22,
-                height=22,
-                corner_radius=6,
-                fg_color='transparent',
-                hover_color=DANGER_HOVER,
-                command=lambda a=account: self.delete_account(a),
-            )
+            self._account_row_widgets[biz] = {
+                'row': row,
+                'name_lbl': name_lbl,
+                'count_lbl': count_lbl,
+                'cb_var': cb_var,
+            }
 
-            def on_enter(_event: tk.Event, r: ctk.CTkFrame = row, sel: bool = is_selected, cl: ctk.CTkLabel = count_lbl, db: ctk.CTkButton = del_btn) -> None:
-                if not sel:
-                    r.configure(fg_color=SIDE_HOVER)
-                if cl.winfo_ismapped():
-                    cl.pack_forget()
-                if not db.winfo_ismapped():
-                    db.pack(side='right', padx=(2, 6))
+            if self.account_batch_mode:
+                def on_batch_enter(_event: tk.Event, r: ctk.CTkFrame = row, b: str = biz) -> None:
+                    if b not in self.batch_account_bizs:
+                        r.configure(fg_color=SIDE_HOVER)
 
-            def on_leave(event: tk.Event, r: ctk.CTkFrame = row, sel: bool = is_selected, cl: ctk.CTkLabel = count_lbl, db: ctk.CTkButton = del_btn) -> None:
-                target = r.winfo_containing(event.x_root, event.y_root)
-                if _is_descendant(target, r):
-                    return
-                r.configure(fg_color=SIDE_ACTIVE if sel else 'transparent')
-                if db.winfo_ismapped():
-                    db.pack_forget()
-                if not cl.winfo_ismapped():
-                    cl.pack(side='right', padx=(4, 10))
+                def on_batch_leave(event: tk.Event, r: ctk.CTkFrame = row, b: str = biz) -> None:
+                    target = r.winfo_containing(event.x_root, event.y_root)
+                    if _is_descendant(target, r):
+                        return
+                    r.configure(fg_color=SIDE_ACTIVE if b in self.batch_account_bizs else 'transparent')
 
-            for w in (row, avatar_lbl, name_lbl, count_lbl, del_btn):
-                w.bind('<Enter>', on_enter)
-                w.bind('<Leave>', on_leave)
-            for w in (row, avatar_lbl, name_lbl, count_lbl):
-                w.bind('<Button-1>', lambda _, b=biz: self.select_account(b))
+                for w in (row, avatar_lbl, name_lbl, count_lbl):
+                    w.bind('<Enter>', on_batch_enter)
+                    w.bind('<Leave>', on_batch_leave)
+                    w.bind('<Button-1>', lambda _, b=biz: self.toggle_account_batch_item(b))
+            else:
+                del_btn = ctk.CTkButton(
+                    row,
+                    text='',
+                    image=self.icons.get('close', SIDE_MUTED, 11),
+                    width=22,
+                    height=22,
+                    corner_radius=6,
+                    fg_color='transparent',
+                    hover_color=DANGER_HOVER,
+                    command=lambda a=account: self.delete_account(a),
+                )
 
-        if not self.selected_biz and accounts:
-            saved = self.store.settings().get('selected_biz')
-            preferred = next((a for a in accounts if a['biz'] == saved), None)
-            if preferred is None:
-                preferred = max(accounts, key=lambda a: len(self.store.articles(a['biz'])))
-            self.select_account(preferred['biz'])
+                def on_enter(_event: tk.Event, r: ctk.CTkFrame = row, b: str = biz, cl: ctk.CTkLabel = count_lbl, db: ctk.CTkButton = del_btn) -> None:
+                    if b != self.selected_biz:
+                        r.configure(fg_color=SIDE_HOVER)
+                    if cl.winfo_ismapped():
+                        cl.pack_forget()
+                    if not db.winfo_ismapped():
+                        db.pack(side='right', padx=(2, 6))
+
+                def on_leave(event: tk.Event, r: ctk.CTkFrame = row, b: str = biz, cl: ctk.CTkLabel = count_lbl, db: ctk.CTkButton = del_btn) -> None:
+                    target = r.winfo_containing(event.x_root, event.y_root)
+                    if _is_descendant(target, r):
+                        return
+                    r.configure(fg_color=SIDE_ACTIVE if b == self.selected_biz else 'transparent')
+                    if db.winfo_ismapped():
+                        db.pack_forget()
+                    if not cl.winfo_ismapped():
+                        cl.pack(side='right', padx=(4, 10))
+
+                for w in (row, avatar_lbl, name_lbl, count_lbl, del_btn):
+                    w.bind('<Enter>', on_enter)
+                    w.bind('<Leave>', on_leave)
+                for w in (row, avatar_lbl, name_lbl, count_lbl):
+                    w.bind('<Button-1>', lambda _, b=biz: self.select_account(b))
+
+        if auto_pick_biz:
+            self.table_signature = None
+            if self.view == 'library':
+                self._render_rows()
+            self.root.after(10, self._refresh_once)
+
+    def _remove_accounts(self, targets: list[dict[str, Any]]) -> None:
+        """统一执行单个或批量移除公众号：预先切换选中项，单次重绘避免闪屏。"""
+        if not targets:
+            return
+        bizs = [a['biz'] for a in targets]
+        biz_set = set(bizs)
+        names = [a['name'] for a in targets]
+        now = time.monotonic()
+        for biz in bizs:
+            self.deleted_biz_until[biz] = now + 5
+            self.scan_states.pop(biz, None)
+
+        self.store.delete_accounts(biz_set, remove_articles=True)
+        self.batch_account_bizs.difference_update(biz_set)
+        self.account_batch_mode = False
+
+        remaining = self.store.accounts()
+        switched_selection = False
+        if self.selected_biz in biz_set:
+            switched_selection = True
+            self.selected_ids.clear()
+            self.page = 1
+            if remaining:
+                next_biz = remaining[0]['biz']
+                self.selected_biz = next_biz
+                self.store.set_setting('selected_biz', next_biz)
+                self.scan_state = self.scan_states.get(next_biz, {})
+            else:
+                self.selected_biz = None
+                self.scan_state = {}
+
+        self.account_signature = None
+        self.download_signature = None
+        self._redraw()
+
+        if switched_selection and self.selected_biz:
+            self.root.after(20, self._refresh_once)
+
+        if len(targets) == 1:
+            self.toast.show(f'已移除公众号「{names[0]}」', kind='info')
+        else:
+            self.toast.show(f'已批量移除 {len(targets)} 个公众号', kind='info')
+
+        def worker() -> None:
+            for biz, name in zip(bizs, names):
+                self.engine.delete_account(biz)
+                self.log(f'已移除公众号：{name}')
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def delete_account(self, account: dict[str, Any]) -> None:
-        biz = account['biz']
         name = account['name']
         confirmed = show_confirm_modal(
             self.root,
@@ -1459,37 +1722,46 @@ class DesktopApp:
         )
         if not confirmed:
             return
-        self.deleted_biz_until[biz] = time.monotonic() + 5
-        self.scan_states.pop(biz, None)
-        if self.selected_biz == biz:
-            self.selected_biz = None
-            self.scan_state = {}
-            self.selected_ids.clear()
-            self.page = 1
-        self.store.delete_account(biz, remove_articles=True)
-        self.account_signature = None
-        self.table_signature = None
-        self.download_signature = None
-        self._redraw()
-        self.toast.show(f'已移除公众号「{name}」', kind='info')
+        self._remove_accounts([account])
 
-        def worker() -> None:
-            self.engine.delete_account(biz)
-            self.log(f'已移除公众号：{name}')
-            self.changed()
-
-        threading.Thread(target=worker, daemon=True).start()
+    def delete_selected_accounts(self) -> None:
+        if not self.batch_account_bizs:
+            return
+        accounts = self.store.accounts()
+        targets = [a for a in accounts if a['biz'] in self.batch_account_bizs]
+        if not targets:
+            return
+        if len(targets) <= 3:
+            names_preview = '、'.join(f'「{a["name"]}」' for a in targets)
+            summary = f'确定从列表中移除 {names_preview} 共 {len(targets)} 个公众号吗？'
+        else:
+            names_preview = '、'.join(f'「{a["name"]}」' for a in targets[:3])
+            summary = f'确定从列表中移除 {names_preview} 等 {len(targets)} 个公众号吗？'
+        confirmed = show_confirm_modal(
+            self.root,
+            title='批量移除公众号',
+            message=f'{summary}\n\n仅移除左侧列表、会话和文章索引，已下载到本地硬盘的文件不会被删除。',
+            confirm_text=f'移除 {len(targets)} 个',
+            cancel_text='取消',
+            danger=True,
+        )
+        if not confirmed:
+            return
+        self._remove_accounts(targets)
 
     def select_account(self, biz: str) -> None:
+        if self.account_batch_mode:
+            self.toggle_account_batch_item(biz)
+            return
+        if biz == self.selected_biz and self.view == 'library':
+            return
         self.selected_biz = biz
         self.store.set_setting('selected_biz', biz)
         self.selected_ids.clear()
         self.page = 1
-        self.table_signature = None
-        self.account_signature = None
         self.scan_state = self.scan_states.get(biz, {})
+        self._sync_account_row_styles()
         self.show_view('library')
-        self._render_accounts()
         self.root.after(10, self._refresh_once)
 
     def _refresh_once(self) -> None:
@@ -1526,17 +1798,19 @@ class DesktopApp:
 
     def show_view(self, key: str) -> None:
         self._close_extras_popover()
+        view_changed = self._active_view != key
         self.view = key
-        for name, page in self.pages.items():
-            page.pack_forget()
-            active = name == key
-            self.nav_rows[name].configure(fg_color=SIDE_ACTIVE if active else 'transparent')
-            self.nav_buttons[name].configure(
-                fg_color='transparent',
-                hover_color=SIDE_ACTIVE if active else SIDE_HOVER,
-                font=(FONT, 14, 'bold' if active else 'normal'),
-            )
-        self.pages[key].pack(fill='both', expand=True)
+        if view_changed:
+            for name in self.pages:
+                active = name == key
+                self.nav_rows[name].configure(fg_color=SIDE_ACTIVE if active else 'transparent')
+                self.nav_buttons[name].configure(
+                    fg_color='transparent',
+                    hover_color=SIDE_ACTIVE if active else SIDE_HOVER,
+                    font=(FONT, 14, 'bold' if active else 'normal'),
+                )
+            self.pages[key].tkraise()
+            self._active_view = key
         acc_name = next((a['name'] for a in self.store.accounts() if a['biz'] == self.selected_biz), '')
         titles = {
             'library': '文章库' + (' / ' + acc_name if acc_name else ''),
@@ -1606,6 +1880,10 @@ class DesktopApp:
         return [item for item in items if matches(item)]
 
     def _render_pager(self, pages: int) -> None:
+        pager_sig = (self.page, pages)
+        if pager_sig == self._pager_signature:
+            return
+        self._pager_signature = pager_sig
         for child in self.pager_buttons_frame.winfo_children():
             child.destroy()
 
@@ -1745,9 +2023,13 @@ class DesktopApp:
         table_logical_w = int(self.table.winfo_width() / scale) if self.table.winfo_width() > 100 else 760
         title_budget_px = max(240, table_logical_w - 310)
 
-        signature = tuple((x['id'], x['title'], x['status'], x.get('error'), x['id'] in self.selected_ids) for x in page_items)
-        signature = (self.selected_biz, self.page, title_budget_px // 25, signature)
+        if not page_items:
+            signature = ('__empty__', bool(self.selected_biz), query_active(self))
+        else:
+            row_sig = tuple((x['id'], x['title'], x['status'], x.get('error'), x['id'] in self.selected_ids) for x in page_items)
+            signature = (self.selected_biz, self.page, title_budget_px // 25, row_sig)
         if signature == self.table_signature:
+            self.select_all_var.set(bool(page_items) and all(x['id'] in self.selected_ids for x in page_items))
             return
         self.table_signature = signature
 
@@ -2373,11 +2655,11 @@ class DesktopApp:
         auto_ready = can_auto and has_zip_asset and target_path is not None
 
         dialog = ctk.CTkToplevel(self.root)
+        dialog.withdraw()
         dialog.title(f'发现新版本 v{info.latest_version}')
         dialog.configure(fg_color=BG)
         dialog.resizable(False, False)
         dialog.transient(self.root)
-        style_window_titlebar(dialog)
 
         frame = ctk.CTkFrame(dialog, fg_color=WHITE, corner_radius=12, border_width=1, border_color=LINE)
         frame.pack(fill='both', expand=True, padx=18, pady=18)
@@ -2505,6 +2787,7 @@ class DesktopApp:
             install_btn_holder['btn'] = install_btn
 
         center_modal(dialog, self.root, 500, 220 if auto_ready else 245)
+        dialog.deiconify()
         safe_grab_modal(dialog)
 
     def close(self) -> None:
