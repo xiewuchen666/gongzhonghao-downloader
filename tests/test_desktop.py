@@ -4,7 +4,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from desktop_core import LibraryStore, DownloadQueue, markdown_document
 from downloader import WechatDownloader, DownloadError
@@ -240,6 +240,92 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(self.store.articles('MzB=='), [])
         self.assertEqual(len(self.store.articles('MzC==')), 1)
         self.assertIsNone(self.store.settings().get('selected_biz'))
+        # 删除后后台队列回写旧文章 ID 不应抛 KeyError
+        self.assertFalse(self.store.update('nonexistent-id', status='done'))
+
+    def test_add_urls_preserves_existing_account_title_and_timestamp(self):
+        self.store.merge('MzTest==', [{'url': URL, 'title': '真实标题', 'published': 1700000000}])
+        items = self.store.add_urls([URL])
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]['biz'], 'MzTest==')
+        self.assertEqual(items[0]['title'], '真实标题')
+        self.assertEqual(items[0]['published'], 1700000000)
+
+    def test_write_comments_excel_strips_illegal_xml_control_chars(self):
+        from desktop_core import write_comments_excel
+        from openpyxl import load_workbook
+        target = self.root / '留言.xlsx'
+        comments_data = {
+            'enabled': True,
+            'total': 1,
+            'comments': [
+                {
+                    'content_id': '1',
+                    'nick_name': '用户\x00测试\x0b',
+                    'content': '正文含控制符\x1f正常文字',
+                    'like_num': 3,
+                    'create_time': 1700000000,
+                    'ip_wording': '上海\x08',
+                    'replies': [{'is_from_author': True, 'content': '回复\x0c内容', 'like_num': 1, 'create_time': 1700000100}],
+                }
+            ],
+        }
+        write_comments_excel(target, {'title': '测试'}, comments_data)
+        wb = load_workbook(target)
+        row = [cell.value for cell in wb.active[2]]
+        self.assertEqual(row[2], '用户测试')
+        self.assertEqual(row[3], '正文含控制符正常文字')
+        self.assertEqual(row[6], '上海')
+        self.assertEqual(row[7], '[作者] 回复内容')
+
+    def test_fetch_article_comments_paginates_past_passive_cache_overlap(self):
+        with tempfile.TemporaryDirectory() as d:
+            engine = WechatEngine(d, d)
+            self.addCleanup(engine.session.close)
+            cached = {
+                'comment_total': 2,
+                'comments': [{'content_id': 'c1', 'nick_name': 'A', 'content': '第一条', 'like_num': 5, 'create_time': 1, 'replies': []}],
+            }
+            page1 = MagicMock()
+            page1.json.return_value = {
+                'base_resp': {'ret': 0},
+                'elected_comment_total_cnt': 2,
+                'continue_flag': 1,
+                'buffer': 'buf2',
+                'elected_comment': [{'content_id': 'c1', 'nick_name': 'A', 'content': '第一条', 'like_num': 5, 'create_time': 1}],
+            }
+            page2 = MagicMock()
+            page2.json.return_value = {
+                'base_resp': {'ret': 0},
+                'elected_comment_total_cnt': 2,
+                'continue_flag': 0,
+                'buffer': '',
+                'elected_comment': [{'content_id': 'c2', 'nick_name': 'B', 'content': '第二条', 'like_num': 2, 'create_time': 2}],
+            }
+            mock_session = MagicMock()
+            mock_session.__enter__.return_value = mock_session
+            mock_session.get.side_effect = [page1, page2]
+            with patch.object(engine, 'cached_extras', return_value=cached), \
+                 patch.object(engine, '_credentials', return_value={'uin': 'u', 'key': 'k'}), \
+                 patch.object(engine, '_build_auth_session', return_value=mock_session), \
+                 patch.object(engine.close_event, 'wait', return_value=False):
+                result = engine.fetch_article_comments('MzTest==', '888', URL)
+            self.assertEqual([c['content_id'] for c in result['comments']], ['c1', 'c2'])
+
+    def test_stop_guard_tolerates_broken_pipe_and_clears_handles(self):
+        with tempfile.TemporaryDirectory() as d:
+            engine = WechatEngine(d, d)
+            self.addCleanup(engine.session.close)
+            broken_conn = MagicMock()
+            broken_conn.sendall.side_effect = BrokenPipeError('gone')
+            dead_proc = MagicMock()
+            dead_proc.wait.return_value = 1
+            dead_proc.poll.return_value = 1
+            engine.guard_connection = broken_conn
+            engine.guard_process = dead_proc
+            engine._stop_guard()
+            self.assertIsNone(engine.guard_connection)
+            self.assertIsNone(engine.guard_process)
 
 
 class EngineTests(unittest.TestCase):

@@ -115,10 +115,13 @@ def wechat_url(value):
     return parsed
 
 
+_PUBLIC_QUERY_ORDER = ("__biz", "mid", "idx", "sn", "chksm")
+
+
 def public_url(value):
     parsed = wechat_url(value)
     query = parse_qs(parsed.query)
-    safe = {k: v[-1] for k, v in query.items() if k in PUBLIC_QUERY}
+    safe = [(k, query[k][-1]) for k in _PUBLIC_QUERY_ORDER if k in query]
     return urlunparse(("https", HOST, parsed.path, "", urlencode(safe), ""))
 
 
@@ -293,9 +296,9 @@ class HistoryClient:
 def load_history_file(path, biz):
     """Import a JSON response, JSON page array or HAR; never retain auth."""
     path = Path(path)
-    if path.stat().st_size > 100 * 1024 * 1024:
-        raise DownloadError("历史文件超过100MB，请分批导入。")
     try:
+        if path.stat().st_size > 100 * 1024 * 1024:
+            raise DownloadError("历史文件超过100MB，请分批导入。")
         data = json.loads(path.read_text(encoding="utf-8-sig"))
         pages = []
         if isinstance(data, dict) and "log" in data:

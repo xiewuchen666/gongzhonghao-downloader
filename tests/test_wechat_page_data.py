@@ -33,6 +33,8 @@ class PageDataTests(unittest.TestCase):
         self.assertEqual(assigned_string("window.biz = '' || '' || 'MzExample==';", 'biz'), 'MzExample==')
         self.assertEqual(assigned_string("window.msg_title = window.title = '中文\\x26标题' || '';", 'msg_title'), '中文&标题')
         self.assertEqual(assigned_string("window.nickname === '错误匹配';", 'nickname'), '')
+        self.assertEqual(assigned_string("var comment_id = '987654' * 1;", 'comment_id'), '987654')
+        self.assertEqual(assigned_string("window.idx = 2;", 'idx'), '2')
 
     def test_data_literals_support_template_not_code(self):
         value = LiteralReader("{a: '9' * 1, b: [false, null, '中文\\x0a第二行',], c: '', d: 'LINK_TYPE_MP_APPMSG' * 1, e: 'BAD' * 1 || 'fallback',}").value()

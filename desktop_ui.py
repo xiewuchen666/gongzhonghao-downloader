@@ -5,6 +5,7 @@ import logging
 import os
 import queue
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -139,6 +140,21 @@ def _truncate_by_pixels(text: str, max_px: int) -> str:
     return text
 
 
+def _format_short_date(raw: Any) -> str:
+    """安全格式化时间戳为 YYYY-MM-DD（兼容毫秒时间戳与异常值）。"""
+    if not raw:
+        return '—'
+    try:
+        ts = int(raw)
+        if ts > 10_000_000_000:
+            ts //= 1000
+        if ts <= 0:
+            return '—'
+        return datetime.fromtimestamp(ts).strftime('%Y-%m-%d')
+    except (TypeError, ValueError, OSError, OverflowError):
+        return '—'
+
+
 def _build_page_tokens(current: int, total: int) -> list[int | str]:
     """生成紧凑数字页码序列（例如 [1, 2, 3, '…', 12]）。"""
     if total <= 5:
@@ -201,13 +217,16 @@ class DesktopApp:
         self.download_signature: Any = None
         self._pager_signature: Any = None
         self._account_row_widgets: dict[str, dict[str, Any]] = {}
+        self._active_task_bars: list[ctk.CTkProgressBar] = []
         self.account_batch_mode = False
         self.batch_account_bizs: set[str] = set()
         self.scan_state: dict[str, Any] = {}
         self.scan_states: dict[str, dict[str, Any]] = {}
         self.operation_busy = False
+        self._operation_count = 0
         self.refresh_busy = False
         self.deleted_biz_until: dict[str, float] = {}
+        self._deleted_lock = threading.Lock()
         self.messages: list[str] = []
         self.log_expanded = False
         self.extras_popover: Optional[ctk.CTkFrame] = None
@@ -438,7 +457,7 @@ class DesktopApp:
         self.account_box = ctk.CTkScrollableFrame(
             side,
             height=60,
-            fg_color='transparent',
+            fg_color=SIDE,
             scrollbar_button_color='#244839',
             scrollbar_button_hover_color=SIDE_ACTIVE,
         )
@@ -1090,7 +1109,12 @@ class DesktopApp:
     def _update_link_count(self) -> None:
         raw = self.link_text.get('1.0', 'end')
         has_text = bool(raw.strip())
-        urls = list(dict.fromkeys(url.rstrip(').,，。；;') for url in re.findall(r'https://mp\.weixin\.qq\.com/[^\s<>"\]]+', raw)))
+        urls = list(
+            dict.fromkeys(
+                re.sub(r'^http://', 'https://', url.rstrip(').,，。；;）】\'"'))
+                for url in re.findall(r'https?://mp\.weixin\.qq\.com/[^\s<>"\'\]]+', raw)
+            )
+        )
         count = len(urls)
         if has_text and not self.link_clear_btn.winfo_ismapped():
             self.link_clear_btn.pack(side='right', padx=(0, 4))
@@ -1326,13 +1350,16 @@ class DesktopApp:
             finally:
                 self.post(self._operation_finished)
 
+        self._operation_count += 1
         self.operation_busy = True
         self.connect_btn.configure(state='disabled')
         threading.Thread(target=worker, daemon=True).start()
 
     def _operation_finished(self) -> None:
-        self.operation_busy = False
-        self.connect_btn.configure(state='normal')
+        self._operation_count = max(0, self._operation_count - 1)
+        self.operation_busy = self._operation_count > 0
+        if not self.operation_busy and not self.closing:
+            self.connect_btn.configure(state='normal')
         self._update_connection()
         self.changed()
 
@@ -1349,6 +1376,13 @@ class DesktopApp:
         if self.closing:
             self.hint.configure(text='正在保存当前文章并恢复网络设置，请稍候…')
 
+    def _is_biz_deleted(self, biz: Optional[str]) -> bool:
+        if not biz:
+            return False
+        now = time.monotonic()
+        with self._deleted_lock:
+            return self.deleted_biz_until.get(biz, 0) > now
+
     def _refresh(self) -> None:
         if self.closed:
             return
@@ -1363,11 +1397,10 @@ class DesktopApp:
             def worker() -> None:
                 try:
                     accounts = self.engine.accounts()
-                    now = time.monotonic()
-                    accounts = [a for a in accounts if self.deleted_biz_until.get(a.get('biz'), 0) <= now]
+                    accounts = [a for a in accounts if not self._is_biz_deleted(a.get('biz'))]
                     self.store.sync_accounts(accounts)
-                    state = self.engine.scan(selected) if selected and self.deleted_biz_until.get(selected, 0) <= now else {}
-                    if selected and state.get('articles') and self.deleted_biz_until.get(selected, 0) <= now:
+                    state = self.engine.scan(selected) if selected and not self._is_biz_deleted(selected) else {}
+                    if selected and state.get('articles') and not self._is_biz_deleted(selected):
                         self.store.merge(selected, state['articles'])
                     self.post(lambda s=state, b=selected: self._apply_refresh(s, b))
                 except DownloadError:
@@ -1461,22 +1494,29 @@ class DesktopApp:
         elif self.account_batch_bar.winfo_ismapped():
             self.account_batch_bar.pack_forget()
 
+    def _apply_account_row_bg(self, widgets: dict[str, Any], bg: str, bold: Optional[bool] = None) -> None:
+        """同步更新侧栏公众号行及其子标签背景，防止 CustomTkinter 透明背景重绘出现灰色阴影方块。"""
+        row = widgets['row']
+        row.configure(fg_color=bg)
+        for key in ('avatar_lbl', 'name_lbl', 'count_lbl'):
+            lbl = widgets.get(key)
+            if lbl is not None:
+                lbl.configure(fg_color=bg, bg_color=bg)
+        if bold is not None:
+            widgets['name_lbl'].configure(font=(FONT, 13, 'bold' if bold else 'normal'))
+
     def _sync_account_row_styles(self) -> None:
         """原地更新侧栏公众号行的选中/勾选高亮，避免销毁重建导致闪屏。"""
         for biz, widgets in self._account_row_widgets.items():
-            row = widgets['row']
-            name_lbl = widgets['name_lbl']
             if self.account_batch_mode:
                 checked = biz in self.batch_account_bizs
-                row.configure(fg_color=SIDE_ACTIVE if checked else 'transparent')
-                name_lbl.configure(font=(FONT, 13, 'bold' if checked else 'normal'))
+                self._apply_account_row_bg(widgets, SIDE_ACTIVE if checked else SIDE, bold=checked)
                 cb_var = widgets.get('cb_var')
                 if cb_var is not None and cb_var.get() != checked:
                     cb_var.set(checked)
             else:
                 is_selected = biz == self.selected_biz
-                row.configure(fg_color=SIDE_ACTIVE if is_selected else 'transparent')
-                name_lbl.configure(font=(FONT, 13, 'bold' if is_selected else 'normal'))
+                self._apply_account_row_bg(widgets, SIDE_ACTIVE if is_selected else SIDE, bold=is_selected)
 
     def toggle_account_batch_mode(self) -> None:
         accounts = self.store.accounts()
@@ -1556,9 +1596,9 @@ class DesktopApp:
             biz = account['biz']
             count_val = counts_map[biz]
             is_active = (biz in self.batch_account_bizs) if self.account_batch_mode else (biz == self.selected_biz)
-            base_bg = SIDE_ACTIVE if is_active else 'transparent'
+            base_bg = SIDE_ACTIVE if is_active else SIDE
 
-            row = ctk.CTkFrame(self.account_box, fg_color=base_bg, corner_radius=8, height=38, cursor='hand2')
+            row = ctk.CTkFrame(self.account_box, fg_color=base_bg, bg_color=SIDE, corner_radius=8, height=38, cursor='hand2')
             row.pack(fill='x', pady=2, padx=2)
             row.pack_propagate(False)
 
@@ -1585,7 +1625,7 @@ class DesktopApp:
                 avatar_pad = (9, 8)
                 max_chars = 9
 
-            avatar_lbl = ctk.CTkLabel(row, text='', image=self.icons.avatar(biz, account['name'], 22))
+            avatar_lbl = ctk.CTkLabel(row, text='', image=self.icons.avatar(biz, account['name'], 22), fg_color=base_bg, bg_color=base_bg)
             avatar_lbl.pack(side='left', padx=avatar_pad)
 
             display_name = account['name'][:max_chars] + ('…' if len(account['name']) > max_chars else '')
@@ -1596,30 +1636,35 @@ class DesktopApp:
                 color=SIDE_TEXT,
                 bold=is_active,
                 anchor='w',
+                fg_color=base_bg,
+                bg_color=base_bg,
             )
             name_lbl.pack(side='left', fill='x', expand=True)
 
             # 默认显示文章总数，普通模式下 Hover 时切换为柔和的移除按钮
-            count_lbl = self.label(row, str(count_val) if count_val else '', size=11, color=SIDE_MUTED)
+            count_lbl = self.label(row, str(count_val) if count_val else '', size=11, color=SIDE_MUTED, fg_color=base_bg, bg_color=base_bg)
             count_lbl.pack(side='right', padx=(4, 10))
 
-            self._account_row_widgets[biz] = {
+            row_widgets = {
                 'row': row,
+                'avatar_lbl': avatar_lbl,
                 'name_lbl': name_lbl,
                 'count_lbl': count_lbl,
                 'cb_var': cb_var,
             }
+            self._account_row_widgets[biz] = row_widgets
 
             if self.account_batch_mode:
-                def on_batch_enter(_event: tk.Event, r: ctk.CTkFrame = row, b: str = biz) -> None:
+                def on_batch_enter(_event: tk.Event, rw: dict[str, Any] = row_widgets, b: str = biz) -> None:
                     if b not in self.batch_account_bizs:
-                        r.configure(fg_color=SIDE_HOVER)
+                        self._apply_account_row_bg(rw, SIDE_HOVER)
 
-                def on_batch_leave(event: tk.Event, r: ctk.CTkFrame = row, b: str = biz) -> None:
+                def on_batch_leave(event: tk.Event, rw: dict[str, Any] = row_widgets, b: str = biz) -> None:
+                    r = rw['row']
                     target = r.winfo_containing(event.x_root, event.y_root)
                     if _is_descendant(target, r):
                         return
-                    r.configure(fg_color=SIDE_ACTIVE if b in self.batch_account_bizs else 'transparent')
+                    self._apply_account_row_bg(rw, SIDE_ACTIVE if b in self.batch_account_bizs else SIDE)
 
                 for w in (row, avatar_lbl, name_lbl, count_lbl):
                     w.bind('<Enter>', on_batch_enter)
@@ -1638,19 +1683,20 @@ class DesktopApp:
                     command=lambda a=account: self.delete_account(a),
                 )
 
-                def on_enter(_event: tk.Event, r: ctk.CTkFrame = row, b: str = biz, cl: ctk.CTkLabel = count_lbl, db: ctk.CTkButton = del_btn) -> None:
+                def on_enter(_event: tk.Event, rw: dict[str, Any] = row_widgets, b: str = biz, cl: ctk.CTkLabel = count_lbl, db: ctk.CTkButton = del_btn) -> None:
                     if b != self.selected_biz:
-                        r.configure(fg_color=SIDE_HOVER)
+                        self._apply_account_row_bg(rw, SIDE_HOVER)
                     if cl.winfo_ismapped():
                         cl.pack_forget()
                     if not db.winfo_ismapped():
                         db.pack(side='right', padx=(2, 6))
 
-                def on_leave(event: tk.Event, r: ctk.CTkFrame = row, b: str = biz, cl: ctk.CTkLabel = count_lbl, db: ctk.CTkButton = del_btn) -> None:
+                def on_leave(event: tk.Event, rw: dict[str, Any] = row_widgets, b: str = biz, cl: ctk.CTkLabel = count_lbl, db: ctk.CTkButton = del_btn) -> None:
+                    r = rw['row']
                     target = r.winfo_containing(event.x_root, event.y_root)
                     if _is_descendant(target, r):
                         return
-                    r.configure(fg_color=SIDE_ACTIVE if b == self.selected_biz else 'transparent')
+                    self._apply_account_row_bg(rw, SIDE_ACTIVE if b == self.selected_biz else SIDE)
                     if db.winfo_ismapped():
                         db.pack_forget()
                     if not cl.winfo_ismapped():
@@ -1676,8 +1722,10 @@ class DesktopApp:
         biz_set = set(bizs)
         names = [a['name'] for a in targets]
         now = time.monotonic()
+        with self._deleted_lock:
+            for biz in bizs:
+                self.deleted_biz_until[biz] = now + 40
         for biz in bizs:
-            self.deleted_biz_until[biz] = now + 5
             self.scan_states.pop(biz, None)
 
         self.store.delete_accounts(biz_set, remove_articles=True)
@@ -1779,10 +1827,14 @@ class DesktopApp:
 
         def worker() -> None:
             try:
+                if self._is_biz_deleted(biz):
+                    return
                 state = self.engine.scan(biz)
+                if self._is_biz_deleted(biz):
+                    return
                 if state.get('articles'):
                     self.store.merge(biz, state['articles'])
-                self.post(lambda: self._set_scan(biz, state))
+                self.post(lambda: (not self._is_biz_deleted(biz)) and self._set_scan(biz, state))
             except DownloadError:
                 pass
 
@@ -1800,8 +1852,10 @@ class DesktopApp:
                 if previous.get('mode') == 'date':
                     for entry, key in ((self.after_date, 'after'), (self.before_date, 'before')):
                         if previous.get(key):
-                            entry.delete(0, 'end')
-                            entry.insert(0, datetime.fromtimestamp(previous[key]).strftime('%Y-%m-%d'))
+                            date_text = _format_short_date(previous[key])
+                            if date_text != '—':
+                                entry.delete(0, 'end')
+                                entry.insert(0, date_text)
             self._render_rows()
 
     def show_view(self, key: str) -> None:
@@ -2100,7 +2154,7 @@ class DesktopApp:
             title_lbl = self.label(row, title, size=13, color=INK, bold=selected, anchor='w')
             title_lbl.grid(row=0, column=1, sticky='ew', padx=(6, 12))
 
-            date = datetime.fromtimestamp(item['published']).strftime('%Y-%m-%d') if item.get('published') else '—'
+            date = _format_short_date(item.get('published'))
             date_lbl = self.label(row, date, size=12, color=MUTED)
             date_lbl.grid(row=0, column=2, sticky='w', padx=6)
 
@@ -2285,7 +2339,10 @@ class DesktopApp:
 
     def download_links(self, images_only: bool = False) -> None:
         raw = self.link_text.get('1.0', 'end')
-        urls = [url.rstrip(').,，。；;') for url in re.findall(r'https://mp\.weixin\.qq\.com/[^\s<>"\]]+', raw)]
+        urls = [
+            re.sub(r'^http://', 'https://', url.rstrip(').,，。；;）】\'"'))
+            for url in re.findall(r'https?://mp\.weixin\.qq\.com/[^\s<>"\'\]]+', raw)
+        ]
         if not urls:
             self.toast.show('请先粘贴有效的微信公众号文章链接', kind='info')
             return
@@ -2346,6 +2403,13 @@ class DesktopApp:
         if signature == self.download_signature:
             return
         self.download_signature = signature
+
+        for bar in self._active_task_bars:
+            try:
+                bar.stop()
+            except (tk.TclError, RuntimeError):
+                pass
+        self._active_task_bars.clear()
 
         for child in self.task_rows.winfo_children():
             child.destroy()
@@ -2445,6 +2509,7 @@ class DesktopApp:
                 )
                 bar.pack(fill='x', pady=(6, 2))
                 bar.start()
+                self._active_task_bars.append(bar)
 
             ctk.CTkFrame(self.task_rows, height=1, fg_color=LINE_SUBTLE).pack(fill='x', padx=14)
 
@@ -2747,19 +2812,25 @@ class DesktopApp:
                     self.post(update_ui)
 
                 def download_worker() -> None:
+                    dl_dir = Path(tempfile.mkdtemp(prefix='wx_update_dl_'))
+                    launched = False
                     try:
-                        dl_dir = Path(tempfile.mkdtemp(prefix='wx_update_dl_'))
                         archive = download_release_asset(
                             info,
                             dl_dir,
                             progress_callback=on_progress,
                             cancel_event=cancel_event,
                         )
+                        if cancel_event.is_set():
+                            raise UpdateError('已取消下载更新。')
                         self.post(lambda: dialog.winfo_exists() and status_var_label.configure(text='下载完成，正在解压并准备重启安装…', text_color=GREEN))
                         stage_and_launch_update(archive, target_path)
+                        launched = True
 
                         def finish_and_relaunch() -> None:
                             downloading_flag['active'] = False
+                            if cancel_event.is_set():
+                                return
                             if dialog.winfo_exists():
                                 dialog.destroy()
                             self.toast.show('更新已就绪，正在重启应用…', kind='success')
@@ -2778,6 +2849,9 @@ class DesktopApp:
                             status_var_label.configure(text=err, text_color=DANGER)
 
                         self.post(show_err)
+                    finally:
+                        if not launched:
+                            shutil.rmtree(dl_dir, ignore_errors=True)
 
                 threading.Thread(target=download_worker, daemon=True, name='update-download').start()
 
@@ -2794,7 +2868,7 @@ class DesktopApp:
             install_btn.pack(side='left')
             install_btn_holder['btn'] = install_btn
 
-        center_modal(self.root, dialog, 500, 220 if auto_ready else 245)
+        center_modal(self.root, dialog, 500, 260)
         dialog.deiconify()
         safe_grab_modal(dialog)
 
@@ -2812,13 +2886,22 @@ class DesktopApp:
 
         def cleanup() -> None:
             try:
-                self.exports.close()
-                self.engine.close()
+                try:
+                    self.exports.close()
+                finally:
+                    self.engine.close()
                 self.post(self._finish_close)
             except Exception as exc:
                 LOGGER.exception('退出清理未完成: %s', exc)
-                self.post(lambda: messagebox.showerror('退出未完成', '请在设置中恢复连接后再退出。', parent=self.root))
-                self.post(lambda: setattr(self, 'closing', False))
+
+                def recover_ui() -> None:
+                    self.closing = False
+                    if not self.operation_busy:
+                        self.connect_btn.configure(state='normal')
+                    self._render_rows()
+                    messagebox.showerror('退出未完成', '请在设置中恢复连接后再退出。', parent=self.root)
+
+                self.post(recover_ui)
 
         threading.Thread(target=cleanup, daemon=True).start()
 
@@ -2841,9 +2924,15 @@ def main() -> None:
     try:
         root.mainloop()
     finally:
-        # 覆盖 macOS 系统 Quit 事件未经过 WM_DELETE_WINDOW 的情况
-        app.exports.close()
-        app.engine.close()
+        # 覆盖 macOS 系统 Quit 事件未经过 WM_DELETE_WINDOW 的情况；确保引擎代理总能恢复
+        try:
+            app.exports.close()
+        except Exception:
+            LOGGER.exception('退出时关闭下载队列失败')
+        try:
+            app.engine.close()
+        except Exception:
+            LOGGER.exception('退出时关闭微信引擎失败')
 
 
 if __name__ == '__main__':

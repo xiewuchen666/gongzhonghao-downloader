@@ -119,6 +119,8 @@ class WechatEngine:
 
     def start(self, connect=False):
         with self.lifecycle, self._network_lock():
+            if self.close_event.is_set():
+                return
             if self.process is None and (self.listening(API_PORT) or self.listening(PROXY_PORT)):
                 raise DownloadError('下载助手已在运行，请使用已打开的窗口。')
             self._stop_process()
@@ -296,8 +298,22 @@ class WechatEngine:
                 raise DownloadError('网络恢复保护未能启动，请重开应用后重试。')
         except Exception:
             if self.guard_connection:
-                self.guard_connection.close()
+                try:
+                    self.guard_connection.close()
+                except OSError:
+                    pass
             self.guard_connection = None
+            if self.guard_process is not None:
+                try:
+                    if self.guard_process.poll() is None:
+                        self.guard_process.terminate()
+                        self.guard_process.wait(timeout=3)
+                except (OSError, subprocess.TimeoutExpired):
+                    try:
+                        self.guard_process.kill()
+                    except OSError:
+                        pass
+                self.guard_process = None
             raise
         finally:
             server.close()
@@ -305,20 +321,34 @@ class WechatEngine:
                 path.unlink(missing_ok=True)
 
     def _stop_guard(self):
-        if self.guard_connection is not None:
-            self.guard_connection.sendall(b'S')
-            self.guard_connection.shutdown(socket.SHUT_WR)
-            reply = self.guard_connection.recv(1)
-            self.guard_connection.close()
-            self.guard_connection = None
-            if reply != b'D':
-                raise DownloadError('网络恢复保护未完成收尾，请稍后再退出。')
-        if self.guard_process is not None:
+        conn = self.guard_connection
+        self.guard_connection = None
+        guard_lost = False
+        if conn is not None:
+            reply = b''
             try:
-                self.guard_process.wait(timeout=28)
+                conn.sendall(b'S')
+                conn.shutdown(socket.SHUT_WR)
+                reply = conn.recv(1)
+            except OSError:
+                # 守护进程可能已提前退出或通道断开；主进程此时已自行恢复代理，继续清理句柄避免卡死退出。
+                guard_lost = True
+            finally:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+            if not guard_lost and reply != b'D':
+                raise DownloadError('网络恢复保护未完成收尾，请稍后再退出。')
+        proc = self.guard_process
+        if proc is not None:
+            try:
+                proc.wait(timeout=28)
             except subprocess.TimeoutExpired:
                 raise DownloadError('网络恢复仍在进行，请稍候再退出。')
-            self.guard_process = None
+            finally:
+                if proc.poll() is not None or guard_lost:
+                    self.guard_process = None
 
     def _recover_network(self):
         env = dict(
@@ -600,6 +630,7 @@ class WechatEngine:
         limit = 100
         buffer_token = ''
         active_ok = False
+        seen_active = set()
         with self._build_auth_session(account) as session:
             for page in range(max_pages):
                 if self.close_event.is_set():
@@ -641,22 +672,25 @@ class WechatEngine:
                 active_ok = True
                 total = max(total, int(payload.get('elected_comment_total_cnt') or 0))
                 rows = self._parse_comment_items(payload.get('elected_comment'))
-                added_this_page = 0
+                added_active = 0
                 for item in rows:
                     cid = item['content_id']
+                    if cid not in seen_active:
+                        seen_active.add(cid)
+                        added_active += 1
                     if cid not in merged:
                         order.append(cid)
-                        added_this_page += 1
                     merged[cid] = item
                 next_buffer = str(payload.get('buffer') or '')
                 continue_flag = payload.get('continue_flag')
+                has_more_signal = bool(continue_flag) or (bool(next_buffer) and next_buffer != buffer_token)
                 if (
                     continue_flag is False
                     or continue_flag == 0
                     or not rows
-                    or added_this_page == 0
+                    or added_active == 0
                     or (total and len(order) >= total)
-                    or (len(rows) < limit and not next_buffer)
+                    or (not has_more_signal and len(rows) < limit)
                 ):
                     break
                 offset += len(rows)

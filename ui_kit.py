@@ -365,8 +365,8 @@ class ToastManager:
 
 
 def safe_grab_modal(dialog: ctk.CTkToplevel) -> None:
-    """在 macOS Tk 窗口尚未完全可见时安全设置模态焦点，避免 grab failed 异常。"""
-    def _try_grab() -> None:
+    """在 macOS Tk 窗口尚未完全可见时安全设置模态焦点，避免 grab failed 或最小化阻塞。"""
+    def _try_grab(retries: int = 10) -> None:
         try:
             if not dialog.winfo_exists():
                 return
@@ -374,31 +374,39 @@ def safe_grab_modal(dialog: ctk.CTkToplevel) -> None:
             dialog.grab_set()
             dialog.focus_set()
         except tk.TclError:
-            pass
+            if retries > 0:
+                try:
+                    dialog.after(40, lambda: _try_grab(retries - 1))
+                except tk.TclError:
+                    pass
 
-    if IS_MAC:
-        try:
-            dialog.update_idletasks()
-            dialog.wait_visibility()
-        except tk.TclError:
-            pass
     try:
+        dialog.update_idletasks()
         dialog.lift()
         dialog.grab_set()
         dialog.focus_set()
     except tk.TclError:
-        dialog.after(30, _try_grab)
+        try:
+            dialog.after(40, _try_grab)
+        except tk.TclError:
+            pass
 
 
 def center_modal(parent: tk.Misc, dialog: ctk.CTkToplevel, width: int, height: int) -> None:
-    """将自定义弹窗居中显示在主窗口中央。"""
+    """将自定义弹窗居中显示在主窗口中央（兼容 Windows 高分屏与多屏负坐标）。"""
     parent.update_idletasks()
+    try:
+        scale = float(ctk.ScalingTracker.get_window_scaling(dialog) or 1.0)
+    except (AttributeError, TypeError, ValueError, tk.TclError):
+        scale = 1.0
     px = parent.winfo_rootx()
     py = parent.winfo_rooty()
-    pw = max(parent.winfo_width(), width)
-    ph = max(parent.winfo_height(), height)
-    x = max(20, px + (pw - width) // 2)
-    y = max(20, py + (ph - height) // 2)
+    phys_w = round(width * scale)
+    phys_h = round(height * scale)
+    pw = max(parent.winfo_width(), phys_w)
+    ph = max(parent.winfo_height(), phys_h)
+    x = px + (pw - phys_w) // 2
+    y = py + (ph - phys_h) // 2
     dialog.geometry(f'{width}x{height}+{x}+{y}')
     style_window_titlebar(dialog)
 
@@ -425,22 +433,6 @@ def show_confirm_modal(
     card = ctk.CTkFrame(dialog, fg_color=WHITE, corner_radius=12, border_width=1, border_color=LINE)
     card.pack(fill='both', expand=True, padx=16, pady=16)
 
-    ctk.CTkLabel(card, text=title, font=(FONT, 16, 'bold'), text_color=INK, anchor='w').pack(
-        anchor='w', padx=20, pady=(18, 8)
-    )
-    ctk.CTkLabel(
-        card,
-        text=message,
-        font=(FONT, 12),
-        text_color=MUTED,
-        wraplength=368,
-        justify='left',
-        anchor='w',
-    ).pack(anchor='w', padx=20, pady=(0, 18))
-
-    actions = ctk.CTkFrame(card, fg_color='transparent')
-    actions.pack(side='bottom', fill='x', padx=20, pady=(0, 16))
-
     def _close_dialog() -> None:
         try:
             dialog.grab_release()
@@ -455,11 +447,15 @@ def show_confirm_modal(
     def on_cancel() -> None:
         _close_dialog()
 
+    # 先固定底部按钮栏，避免长文案将按钮挤出可视区域
+    actions = ctk.CTkFrame(card, fg_color='transparent')
+    actions.pack(side='bottom', fill='x', padx=20, pady=(0, 16))
+
     ctk.CTkButton(
         actions,
         text=confirm_text,
         command=on_confirm,
-        width=92,
+        width=96,
         height=34,
         corner_radius=8,
         font=(FONT, 12, 'bold'),
@@ -483,9 +479,25 @@ def show_confirm_modal(
         border_color=LINE,
     ).pack(side='right', padx=(0, 10))
 
+    ctk.CTkLabel(card, text=title, font=(FONT, 16, 'bold'), text_color=INK, anchor='w').pack(
+        anchor='w', padx=20, pady=(18, 8)
+    )
+    ctk.CTkLabel(
+        card,
+        text=message,
+        font=(FONT, 12),
+        text_color=MUTED,
+        wraplength=368,
+        justify='left',
+        anchor='w',
+    ).pack(anchor='w', padx=20, pady=(0, 14))
+
+    est_lines = sum(max(1, (len(line) + 23) // 24) for line in (message or '').splitlines())
+    modal_height = min(360, max(215, 145 + est_lines * 21))
+
     dialog.bind('<Escape>', lambda _: on_cancel())
     dialog.protocol('WM_DELETE_WINDOW', on_cancel)
-    center_modal(parent, dialog, 440, 215)
+    center_modal(parent, dialog, 440, modal_height)
     dialog.deiconify()
     safe_grab_modal(dialog)
     parent.wait_window(dialog)

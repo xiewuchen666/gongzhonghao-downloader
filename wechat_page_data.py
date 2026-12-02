@@ -131,12 +131,14 @@ def assigned_string(source, name):
         tail = source[match.end():]
         # Some templates chain: window.msg_title = window.title = '...'.
         tail = re.sub(r'^(?:(?:window\.)?[A-Za-z_$][\w$]*\s*=\s*(?!=))+', '', tail)
-        if not tail or tail[0] not in "\"'":
+        if not tail or (tail[0] not in "\"'" and not tail[0].isdigit()):
             continue
         try:
             value = LiteralReader(tail).value()
             if isinstance(value, str) and value:
                 return value
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                return str(value)
         except (ValueError, SyntaxError, TypeError, IndexError):
             continue
     return ""

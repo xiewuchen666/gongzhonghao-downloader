@@ -145,10 +145,19 @@ def select_release_asset(
     if plat == 'darwin':
         is_arm = any(token in arch for token in ('arm64', 'aarch64'))
         arch_tokens = ('arm64', 'aarch64', 'apple-silicon') if is_arm else ('x64', 'x86_64', 'intel')
+        opposite_tokens = ('x64', 'x86_64', 'intel') if is_arm else ('arm64', 'aarch64', 'apple-silicon')
+
+        def _arch_compatible(name: str) -> bool:
+            low = name.lower()
+            if any(tok in low for tok in ('universal', 'universal2')):
+                return True
+            return not any(tok in low for tok in opposite_tokens)
+
         mac_zips = [
             item for item in valid
             if item['name'].lower().endswith('.zip')
             and any(k in item['name'].lower() for k in ('mac', 'darwin', 'osx'))
+            and _arch_compatible(item['name'])
         ]
         for item in mac_zips:
             if any(tok in item['name'].lower() for tok in arch_tokens):
@@ -159,6 +168,7 @@ def select_release_asset(
             item for item in valid
             if item['name'].lower().endswith('.dmg')
             and any(k in item['name'].lower() for k in ('mac', 'darwin', 'osx'))
+            and _arch_compatible(item['name'])
         ]
         if mac_dmgs:
             return mac_dmgs[0]
@@ -395,17 +405,20 @@ def stage_and_launch_update(
     extract_dir.mkdir(parents=True, exist_ok=True)
 
     if plat == 'darwin':
-        result = subprocess.run(
-            ['/usr/bin/ditto', '-xk', str(archive_path), str(extract_dir)],
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
-        if result.returncode != 0:
+        try:
+            result = subprocess.run(
+                ['/usr/bin/ditto', '-xk', str(archive_path), str(extract_dir)],
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            if result.returncode != 0:
+                raise UpdateError(f'解压 macOS 更新包失败：{result.stderr.strip() or "请重试"}')
+            new_app = _find_extracted_macos_app(extract_dir)
+            subprocess.run(['/usr/bin/xattr', '-cr', str(new_app)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception:
             shutil.rmtree(staging_root, ignore_errors=True)
-            raise UpdateError(f'解压 macOS 更新包失败：{result.stderr.strip() or "请重试"}')
-        new_app = _find_extracted_macos_app(extract_dir)
-        subprocess.run(['/usr/bin/xattr', '-cr', str(new_app)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            raise
 
         backup_path = target_path.with_name(f'{target_path.name}.old.{current_pid}')
         script_path = staging_root / 'apply_update.sh'
@@ -417,13 +430,20 @@ SOURCE={shlex.quote(str(new_app))}
 BACKUP={shlex.quote(str(backup_path))}
 STAGING={shlex.quote(str(staging_root))}
 ARCHIVE={shlex.quote(str(archive_path))}
+ARCHIVE_DIR={shlex.quote(str(archive_path.parent))}
 
-for _ in $(seq 1 200); do
+EXITED=0
+for _ in $(seq 1 400); do
   if ! kill -0 "$PID" 2>/dev/null; then
+    EXITED=1
     break
   fi
   sleep 0.3
 done
+if [ "$EXITED" -ne 1 ]; then
+  rm -rf "$STAGING" 2>/dev/null || true
+  exit 1
+fi
 sleep 0.5
 
 rm -rf "$BACKUP"
@@ -443,6 +463,7 @@ else
 fi
 
 rm -f "$ARCHIVE" 2>/dev/null || true
+rmdir "$ARCHIVE_DIR" 2>/dev/null || true
 rm -rf "$STAGING" 2>/dev/null || true
 """
         script_path.write_text(script_body, encoding='utf-8')
@@ -459,12 +480,14 @@ rm -rf "$STAGING" 2>/dev/null || true
     if plat == 'win32':
         try:
             _safe_extract_zip(archive_path, extract_dir)
-        except (zipfile.BadZipFile, OSError) as exc:
+            exe_name = Path(sys.executable).name if getattr(sys, 'frozen', False) else f'{APP_NAME}.exe'
+            source_dir = _find_extracted_windows_dir(extract_dir, exe_name=exe_name)
+        except Exception as exc:
             shutil.rmtree(staging_root, ignore_errors=True)
+            if isinstance(exc, UpdateError):
+                raise
             raise UpdateError(f'解压 Windows 更新包失败：{exc}') from exc
 
-        exe_name = Path(sys.executable).name if getattr(sys, 'frozen', False) else f'{APP_NAME}.exe'
-        source_dir = _find_extracted_windows_dir(extract_dir, exe_name=exe_name)
         launch_exe = target_path / exe_name
 
         def _ps_quote(value: str) -> str:
@@ -478,16 +501,24 @@ $TargetDir = {_ps_quote(str(target_path))}
 $LaunchExe = {_ps_quote(str(launch_exe))}
 $StagingDir = {_ps_quote(str(staging_root))}
 $ArchivePath = {_ps_quote(str(archive_path))}
+$ArchiveDir = {_ps_quote(str(archive_path.parent))}
 
-for ($i = 0; $i -lt 200; $i++) {{
+$Exited = $false
+for ($i = 0; $i -lt 400; $i++) {{
     if (-not (Get-Process -Id $AppPid -ErrorAction SilentlyContinue)) {{
+        $Exited = $true
         break
     }}
     Start-Sleep -Milliseconds 300
 }}
+if (-not $Exited) {{
+    Remove-Item -LiteralPath $StagingDir -Recurse -Force -ErrorAction SilentlyContinue
+    exit 1
+}}
 Start-Sleep -Milliseconds 800
 
-& robocopy $SourceDir $TargetDir /MIR /R:5 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null
+# 使用 /E 仅覆盖和新增更新包文件，严禁使用 /MIR 避免误删用户放在同目录的其他个人文件或下载目录
+& robocopy $SourceDir $TargetDir /E /R:5 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null
 $rc = $LASTEXITCODE
 if ($rc -ge 8) {{
     exit $rc
@@ -498,6 +529,7 @@ if (Test-Path $LaunchExe) {{
 }}
 
 Remove-Item -LiteralPath $ArchivePath -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath $ArchiveDir -Force -ErrorAction SilentlyContinue
 Remove-Item -LiteralPath $StagingDir -Recurse -Force -ErrorAction SilentlyContinue
 """
         # UTF-8 BOM 确保 Windows PowerShell 5.1 正确识别中文路径

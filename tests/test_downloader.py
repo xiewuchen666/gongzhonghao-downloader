@@ -114,6 +114,21 @@ class ExportTests(unittest.TestCase):
             self.assertEqual(result, {})
             self.assertEqual(list(Path(directory).iterdir()), [])
 
+    def test_image_download_falls_back_to_original_url_and_supports_svg_suffix(self):
+        from downloader import ensure_suffix_from_content_type
+        self.assertEqual(ensure_suffix_from_content_type("https://example.com/get.php?id=1", "image/svg+xml"), ".svg")
+        with tempfile.TemporaryDirectory() as directory:
+            calls = []
+            def fake_download(url, referer):
+                calls.append(url)
+                if "/0?" in url:
+                    raise requests.HTTPError("404")
+                return b"<svg></svg>", "image/svg+xml"
+            with patch.object(self.downloader, "download_binary", side_effect=fake_download):
+                result = self.exporter.download_article_images(self.downloader, ARTICLE_URL, self.article, Path(directory))
+            self.assertEqual(len(calls), 2)
+            self.assertTrue(next(iter(result.values())).endswith(".svg"))
+
     def test_cookie_fallback_and_domain_filter(self):
         jar = requests.cookies.RequestsCookieJar()
         jar.set("test_cookie", "test_value", domain="mp.weixin.qq.com")

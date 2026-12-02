@@ -52,6 +52,10 @@ class UpdaterTests(unittest.TestCase):
         untrusted = updater.select_release_asset([assets[-1]], platform_name='darwin', machine='arm64')
         self.assertIsNone(untrusted)
 
+        # Intel Mac 不应错误回退到仅限 arm64 的压缩包
+        intel_pick = updater.select_release_asset([assets[1]], platform_name='darwin', machine='x86_64')
+        self.assertIsNone(intel_pick)
+
     def test_check_for_updates_parses_github_release(self):
         mock_response = MagicMock()
         mock_response.status_code = 200

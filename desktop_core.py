@@ -113,13 +113,22 @@ class LibraryStore:
                     continue
                 identity = hashlib.sha256(url.encode()).hexdigest()[:24]
                 old = self.data['articles'].get(identity, {})
+                old_biz = old.get('biz')
+                effective_biz = old_biz if (biz == 'links' and old_biz and old_biz != 'links') else biz
+                raw_title = str(source.get('title') or '').strip()
+                old_title = str(old.get('title') or '').strip()
+                if raw_title and not (raw_title == '待解析文章' and old_title and old_title != '待解析文章'):
+                    title = raw_title
+                else:
+                    title = old_title or raw_title or '公众号文章'
+                published = int(source.get('published') or 0) or int(old.get('published') or 0)
                 self.data['articles'][identity] = dict(
                     old,
                     id=identity,
-                    biz=biz,
+                    biz=effective_biz,
                     url=url,
-                    title=str(source.get('title') or old.get('title') or '公众号文章'),
-                    published=int(source.get('published') or 0),
+                    title=title,
+                    published=published,
                     status=old.get('status', 'pending'),
                 )
             self.save()
@@ -127,7 +136,7 @@ class LibraryStore:
     def add_urls(self, urls):
         self.merge('links', [{'url': url, 'title': '待解析文章', 'published': 0} for url in urls])
         identities = {hashlib.sha256(public_url(url).encode()).hexdigest()[:24] for url in urls}
-        return [item for item in self.articles() if item['id'] in identities]
+        return [dict(item, link_download=True) for item in self.articles() if item['id'] in identities]
 
     def articles(self, biz=None):
         with self.lock:
@@ -138,13 +147,20 @@ class LibraryStore:
             return sorted(items, key=lambda x: x.get('published', 0), reverse=True)
 
     @staticmethod
-    def complete(item, formats, include_stats=False):
+    def complete(item, formats, include_stats=False, output_dir=None):
         outputs = item.get('outputs') or {}
         if not formats or not all(
             fmt in outputs and Path(outputs[fmt]).is_file() and Path(outputs[fmt]).stat().st_size > 0
             for fmt in formats
         ):
             return False
+        if output_dir is not None:
+            try:
+                base = Path(output_dir).resolve()
+                if any(base not in Path(outputs[fmt]).resolve().parents for fmt in formats):
+                    return False
+            except OSError:
+                return False
         if include_stats and not item.get('stats'):
             return False
         if any(fmt in formats for fmt in ('Markdown', 'HTML')) and any(
@@ -159,6 +175,10 @@ class LibraryStore:
                 return False
         return True
 
+    def has_article(self, identity) -> bool:
+        with self.lock:
+            return identity in self.data['articles']
+
     def directory_owner(self, directory: Path) -> str | None:
         """从本地文章库查询某个目录当前归属的文章 ID，无需在文章目录下写隐藏 JSON。"""
         target = str(Path(directory).resolve()).lower()
@@ -171,8 +191,12 @@ class LibraryStore:
 
     def update(self, identity, **fields):
         with self.lock:
-            self.data['articles'][identity].update(fields, updated=time.time())
+            entry = self.data['articles'].get(identity)
+            if entry is None:
+                return False
+            entry.update(fields, updated=time.time())
             self.save()
+            return True
 
 
 def markdown_document(article, content):
@@ -280,6 +304,14 @@ def comments_markdown(article: dict, comments_data: dict) -> str:
     return '\n'.join(lines).rstrip() + '\n'
 
 
+_XML_ILLEGAL_RE = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f]')
+
+
+def _clean_excel_text(value) -> str:
+    """移除 Excel/XML 1.0 不允许的控制字符，避免 openpyxl 抛出 IllegalCharacterError。"""
+    return _XML_ILLEGAL_RE.sub('', str(value or '')).strip()
+
+
 def write_comments_excel(target: Path, article: dict, comments_data: dict):
     """将精选留言（含点赞数、回复及回复点赞数）导出为标准 .xlsx 文件。"""
     from openpyxl import Workbook
@@ -310,19 +342,20 @@ def write_comments_excel(target: Path, article: dict, comments_data: dict):
             base_row = [
                 index,
                 '是' if item.get('is_top') else '',
-                item.get('nick_name') or '匿名用户',
-                str(item.get('content') or '').strip(),
+                _clean_excel_text(item.get('nick_name') or '匿名用户') or '匿名用户',
+                _clean_excel_text(item.get('content')),
                 int(item.get('like_num') or 0),
                 _format_comment_time(item.get('create_time')),
-                item.get('ip_wording') or '',
+                _clean_excel_text(item.get('ip_wording')),
             ]
             if not replies:
                 ws.append(base_row + ['', '', ''])
             else:
                 for rep_idx, rep in enumerate(replies):
-                    rep_prefix = '[作者] ' if rep.get('is_from_author') else (f"[{rep.get('nick_name')}] " if rep.get('nick_name') else '')
+                    rep_nick = _clean_excel_text(rep.get('nick_name'))
+                    rep_prefix = '[作者] ' if rep.get('is_from_author') else (f'[{rep_nick}] ' if rep_nick else '')
                     rep_cols = [
-                        rep_prefix + str(rep.get('content') or '').strip(),
+                        rep_prefix + _clean_excel_text(rep.get('content')),
                         int(rep.get('like_num') or 0),
                         _format_comment_time(rep.get('create_time')),
                     ]
@@ -342,8 +375,11 @@ def write_comments_excel(target: Path, article: dict, comments_data: dict):
     ws.freeze_panes = 'A2'
 
     temp = target.with_name(target.stem + '.tmp.xlsx')
-    wb.save(temp)
-    temp.replace(target)
+    try:
+        wb.save(temp)
+        temp.replace(target)
+    finally:
+        temp.unlink(missing_ok=True)
 
 
 def _resolve_article_directory(output: Path, account: str | None, title: str, item_id: str, previous_dir: str | None = None, store: LibraryStore | None = None) -> Path:
@@ -382,7 +418,9 @@ class DownloadQueue:
         added = skipped = 0
         with self.lock:
             for item in items:
-                if item['id'] in self.active_ids or self.store.complete(item, formats, include_stats=include_stats):
+                if item['id'] in self.active_ids or self.store.complete(
+                    item, formats, include_stats=include_stats, output_dir=self.output_dir
+                ):
                     skipped += 1
                     continue
                 self.active_ids.add(item['id'])
@@ -407,13 +445,14 @@ class DownloadQueue:
             item, formats, output, include_stats = job
             while self.paused.is_set() and not self.stopped.wait(.2):
                 pass
-            if self.stopped.is_set():
-                self.store.update(item['id'], status='paused')
-                self.pending.task_done()
-                break
-            self.store.update(item['id'], status='downloading', error='')
-            self.notify()
             try:
+                if self.stopped.is_set():
+                    self.store.update(item['id'], status='paused')
+                    break
+                if not self.store.has_article(item['id']):
+                    continue
+                self.store.update(item['id'], status='downloading', error='')
+                self.notify()
                 changes = self.export(item, formats, output, include_stats=include_stats)
                 self.store.update(item['id'], status='done', error='', **changes)
                 self.log('已保存：' + changes['title'])
@@ -479,13 +518,18 @@ class DownloadQueue:
                 if stats is not None and not stats.get('comment_count') and comments_data.get('total'):
                     stats['comment_count'] = int(comments_data['total'])
 
-            is_link_download = (item.get('biz') == 'links')
+            is_link_download = bool(item.get('link_download')) or (item.get('biz') == 'links')
             account = None if is_link_download else next(
                 (a['name'] for a in self.store.accounts() if a['biz'] == real_biz),
                 article.get('account_name') or '链接下载',
             )
             directory = _resolve_article_directory(output, account, article['title'], item['id'], item.get('directory'), store=self.store)
-            outputs = dict(item.get('outputs') or {})
+            prev_outputs = dict(item.get('outputs') or {})
+            dir_resolved = directory.resolve()
+            outputs = {
+                k: v for k, v in prev_outputs.items()
+                if v and (dir_resolved == Path(v).resolve().parent or dir_resolved in Path(v).resolve().parents)
+            }
             if article.get('cover_url'):
                 exporter.download_cover_image(client, item['url'], article['cover_url'], directory / '封面.jpg')
             need_assets = any(fmt in formats for fmt in ('Markdown', 'HTML', 'PDF', '图片'))
@@ -511,8 +555,11 @@ class DownloadQueue:
                 if fmt == '留言MD':
                     result = comments_markdown(article, comments_data)
                     temp = target.with_suffix(target.suffix + '.tmp')
-                    temp.write_text(result, encoding='utf-8')
-                    temp.replace(target)
+                    try:
+                        temp.write_text(result, encoding='utf-8')
+                        temp.replace(target)
+                    finally:
+                        temp.unlink(missing_ok=True)
                 elif fmt == '留言Excel':
                     write_comments_excel(target, article, comments_data)
                 elif fmt == 'PDF':
@@ -534,8 +581,11 @@ class DownloadQueue:
                         policy = '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; img-src \'self\' data:; style-src \'unsafe-inline\';">'
                         result = result.replace('<meta charset="utf-8">', '<meta charset="utf-8">' + policy)
                     temp = target.with_suffix(target.suffix + '.tmp')
-                    temp.write_text(result, encoding='utf-8')
-                    temp.replace(target)
+                    try:
+                        temp.write_text(result, encoding='utf-8')
+                        temp.replace(target)
+                    finally:
+                        temp.unlink(missing_ok=True)
                 outputs[fmt] = str(target)
             changes = {
                 'title': article['title'],

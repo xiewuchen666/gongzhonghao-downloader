@@ -9,6 +9,7 @@ import os
 import socket
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 if os.name == 'nt':
@@ -18,7 +19,7 @@ else:
 
 
 @contextlib.contextmanager
-def exclusive_lock(lock_path):
+def exclusive_lock(lock_path, timeout=60.0):
     """跨平台独占文件锁，避免主进程与守护进程并发恢复网络代理。"""
     path = Path(lock_path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -27,13 +28,24 @@ def exclusive_lock(lock_path):
             if lock.tell() == 0:
                 lock.write(b'0')
                 lock.flush()
-            lock.seek(0)
-            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+            deadline = time.monotonic() + float(timeout)
+            acquired = False
+            while True:
+                lock.seek(0)
+                try:
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                    acquired = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.1)
             try:
                 yield
             finally:
-                lock.seek(0)
-                msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+                if acquired:
+                    lock.seek(0)
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
     else:
         with path.open('a', encoding='utf-8') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)

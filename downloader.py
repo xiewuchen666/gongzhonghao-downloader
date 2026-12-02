@@ -150,11 +150,32 @@ def format_publish_time(raw) -> str:
     return text
 
 
+_KNOWN_IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".svg", ".ico", ".avif"}
+_NON_IMAGE_DATA_SRC_TAGS = {
+    "iframe", "video", "audio", "source", "script", "a",
+    "mpvoice", "qqmusic", "mp-common-videosnap", "mp-common-mpaudio",
+    "mp-common-profile", "mp-common-product", "mp-miniprogram",
+}
+
+
+def _looks_like_image_url(url: str) -> bool:
+    parsed = urlparse(str(url or "").strip())
+    host = (parsed.netloc or "").lower()
+    if host.endswith(("mmbiz.qpic.cn", "mmbiz.qlogo.cn", "res.wx.qq.com")):
+        return True
+    path = (parsed.path or "").lower()
+    if any(path.endswith(ext) for ext in _KNOWN_IMAGE_SUFFIXES):
+        return True
+    return "wx_fmt=" in (parsed.query or "").lower()
+
+
 def ensure_suffix_from_content_type(url: str, content_type: str) -> str:
     path = urlparse(url).path
     match = re.search(r"\.([a-zA-Z0-9]+)$", path)
     if match:
-        return "." + match.group(1).lower()
+        ext = "." + match.group(1).lower()
+        if ext in _KNOWN_IMAGE_SUFFIXES:
+            return ext
 
     mapping = {
         "image/jpeg": ".jpg",
@@ -162,7 +183,10 @@ def ensure_suffix_from_content_type(url: str, content_type: str) -> str:
         "image/png": ".png",
         "image/webp": ".webp",
         "image/gif": ".gif",
-        "image/bmp": ".bmp"
+        "image/bmp": ".bmp",
+        "image/svg+xml": ".svg",
+        "image/avif": ".avif",
+        "image/x-icon": ".ico",
     }
     return mapping.get((content_type or "").split(";")[0].strip().lower(), ".jpg")
 
@@ -397,8 +421,10 @@ class WechatDownloader:
                 val = tag.get(attr)
                 if val:
                     add_image_candidate(val)
-            if tag.name != "img" and tag.get("data-src"):
-                add_image_candidate(tag.get("data-src"))
+            if tag.name != "img" and tag.name not in _NON_IMAGE_DATA_SRC_TAGS and tag.get("data-src"):
+                candidate_ds = tag.get("data-src")
+                if _looks_like_image_url(candidate_ds):
+                    add_image_candidate(candidate_ds)
 
             style_val = tag.get("style")
             if style_val:
@@ -542,31 +568,41 @@ class ArticleExporter:
         resolved_to_local = {}
         for index, image in enumerate(article["image_items"], start=1):
             image_url = image["resolved_url"]
+            original_url = urljoin(article_url, image.get("original_candidate") or "")
             self.log(f"下载第 {index} 张图片: {image_url}")
-            try:
-                content, content_type = downloader.download_binary(image_url, article_url)
-                if not content or not content_type.lower().startswith("image/"):
-                    raise DownloadError("服务器没有返回有效图片")
-                suffix = ensure_suffix_from_content_type(image_url, content_type)
-                filename = f"{index:03d}{suffix}"
-                image_path = images_dir / filename
-                image_path.write_bytes(content)
-                resolved_to_local[image_url] = f"{subdir_name}/{filename}"
-            except Exception as e:
-                self.log(f"图片 {image_url} 下载失败 (已跳过): {e}")
+            candidates = [image_url]
+            if original_url and original_url != image_url and original_url.startswith(("http://", "https://")):
+                candidates.append(original_url)
+            last_error = None
+            for attempt_url in candidates:
+                try:
+                    content, content_type = downloader.download_binary(attempt_url, article_url)
+                    if not content or not content_type.lower().startswith("image/"):
+                        raise DownloadError("服务器没有返回有效图片")
+                    suffix = ensure_suffix_from_content_type(attempt_url, content_type)
+                    filename = f"{index:03d}{suffix}"
+                    image_path = images_dir / filename
+                    image_path.write_bytes(content)
+                    resolved_to_local[image_url] = f"{subdir_name}/{filename}"
+                    last_error = None
+                    break
+                except Exception as e:
+                    last_error = e
+            if last_error is not None:
+                self.log(f"图片 {image_url} 下载失败 (已跳过): {last_error}")
         return resolved_to_local
 
     def download_cover_image(self, downloader: WechatDownloader, article_url: str, cover_url: str, target_path: Path) -> bool:
         """下载文章封面图并保存为 JPEG（默认 封面.jpg）。"""
         if not cover_url:
             return False
+        temp = target_path.with_suffix(".tmp")
         try:
             content, content_type = downloader.download_binary(cover_url, article_url)
             ctype = (content_type or "").split(";")[0].strip().lower()
             if not content or not ctype.startswith("image/"):
                 return False
             target_path.parent.mkdir(parents=True, exist_ok=True)
-            temp = target_path.with_suffix(".tmp")
             if ctype in ("image/jpeg", "image/jpg") or content[:2] == b"\xff\xd8":
                 temp.write_bytes(content)
             else:
@@ -584,6 +620,8 @@ class ArticleExporter:
         except Exception as exc:
             self.log(f"封面图下载失败 (已跳过): {exc}")
             return False
+        finally:
+            temp.unlink(missing_ok=True)
 
     def build_plain_text(self, article: dict, allow_image_only: bool = False) -> str:
         soup = BeautifulSoup(article["content_html"], "html.parser")
@@ -854,7 +892,8 @@ class ArticleExporter:
         pdf_path = pdf_path.expanduser().resolve()
         pdf_path.parent.mkdir(parents=True, exist_ok=True)
         # Print to a fresh file first: an older PDF must never count as success.
-        with tempfile.TemporaryDirectory(prefix="wechat_pdf_") as work_dir:
+        # ignore_cleanup_errors 避免 Windows 上 Chromium 残留子进程短暂锁住临时 profile 导致已完成 PDF 被误标失败。
+        with tempfile.TemporaryDirectory(prefix="wechat_pdf_", ignore_cleanup_errors=True) as work_dir:
             work = Path(work_dir)
             html_path = work / "print.html"
             html_path.write_text(html_text, encoding="utf-8")
@@ -900,15 +939,10 @@ class ArticleExporter:
     @staticmethod
     def _stop_browser(process):
         if sys.platform == "win32":
-            # Windows 无 os.killpg，优先终止主进程并用 taskkill /T 清理残留渲染子进程。
+            # Windows 无 os.killpg，无论主进程是否已退出都通过 taskkill /T 清理渲染与 Crashpad 子进程树。
             try:
                 process.terminate()
             except OSError:
-                pass
-            try:
-                process.wait(timeout=3)
-                return True
-            except subprocess.TimeoutExpired:
                 pass
             if getattr(process, "pid", None):
                 try:
@@ -917,10 +951,15 @@ class ArticleExporter:
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
                         timeout=5,
-                        creationflags=subprocess.CREATE_NO_WINDOW,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                     )
                 except (OSError, subprocess.TimeoutExpired):
                     pass
+            try:
+                process.wait(timeout=3)
+                return True
+            except subprocess.TimeoutExpired:
+                pass
             try:
                 process.kill()
             except OSError:
