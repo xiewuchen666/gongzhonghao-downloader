@@ -2383,7 +2383,7 @@ class DesktopApp:
         frame.pack(fill='both', expand=True, padx=18, pady=18)
 
         header = ctk.CTkFrame(frame, fg_color='transparent')
-        header.pack(fill='x', padx=22, pady=(20, 8))
+        header.pack(fill='x', padx=22, pady=(20, 12))
         self.label(header, f'发现新版本 v{info.latest_version}', size=18, bold=True).pack(anchor='w')
         size_mb = f' · 约 {info.asset_size / (1024 * 1024):.1f} MB' if info.asset_size > 0 else ''
         self.label(
@@ -2393,26 +2393,11 @@ class DesktopApp:
             color=MUTED,
         ).pack(anchor='w', pady=(4, 0))
 
-        notes_box = ctk.CTkTextbox(
-            frame,
-            height=190,
-            fg_color=SURFACE_SUBTLE,
-            text_color=INK,
-            border_width=1,
-            border_color=LINE,
-            corner_radius=8,
-            font=(FONT, 12),
-            wrap='word',
-        )
-        notes_box.pack(fill='both', expand=True, padx=22, pady=(6, 12))
-        notes_box.insert('1.0', info.notes or '本次发布包含问题修复与功能改进。')
-        notes_box.configure(state='disabled')
-
         status_var_label = self.label(frame, '', size=12, color=MUTED, wraplength=440, justify='left')
-        status_var_label.pack(anchor='w', padx=22, pady=(0, 6))
         if not auto_ready:
             hint_text = blocked_reason if not can_auto else '当前发布未附带适用于本系统的自动更新压缩包，请前往 GitHub Releases 手动下载。'
             status_var_label.configure(text=hint_text)
+            status_var_label.pack(anchor='w', padx=22, pady=(0, 10))
 
         progress_bar = ctk.CTkProgressBar(frame, height=8, fg_color=LINE_SUBTLE, progress_color=GREEN)
         progress_bar.set(0)
@@ -2421,7 +2406,7 @@ class DesktopApp:
         downloading_flag = {'active': False}
 
         btn_bar = ctk.CTkFrame(frame, fg_color='transparent')
-        btn_bar.pack(fill='x', padx=22, pady=(4, 18))
+        btn_bar.pack(side='bottom', fill='x', padx=22, pady=(6, 18))
 
         def open_release_page() -> None:
             webbrowser.open(info.html_url or GITHUB_RELEASES_PAGE)
@@ -2451,7 +2436,10 @@ class DesktopApp:
                 cancel_event.clear()
                 install_btn_holder['btn'].configure(state='disabled', text='正在下载…')
                 later_btn.configure(text='取消下载')
-                progress_bar.pack(fill='x', padx=22, pady=(0, 10), before=btn_bar)
+                if not status_var_label.winfo_manager():
+                    status_var_label.pack(anchor='w', padx=22, pady=(0, 6), before=btn_bar)
+                if not progress_bar.winfo_manager():
+                    progress_bar.pack(fill='x', padx=22, pady=(0, 10), before=btn_bar)
                 status_var_label.configure(text='正在下载更新包…', text_color=MUTED)
 
                 def on_progress(done: int, total: int) -> None:
@@ -2516,7 +2504,7 @@ class DesktopApp:
             install_btn.pack(side='left')
             install_btn_holder['btn'] = install_btn
 
-        center_modal(dialog, self.root, 520, 430)
+        center_modal(dialog, self.root, 500, 220 if auto_ready else 245)
         safe_grab_modal(dialog)
 
     def close(self) -> None:
