@@ -443,6 +443,7 @@ class BatchAccountUITests(unittest.TestCase):
         class StubEngine:
             def __init__(self, data_dir, output_dir, notify=None, log=None):
                 self.connected = False
+                self.state = '未连接微信'
 
             def start(self):
                 pass
@@ -502,17 +503,21 @@ class BatchAccountUITests(unittest.TestCase):
                 app._set_hovered_account(None)
                 self.assertEqual(app._account_row_widgets['MzC==']['name_lbl'].cget('bg'), desktop_ui.SIDE)
 
-                # 点击「管理」进入批量选择模式（此前 pack(before=account_box) 会抛 TclError 中断）
-                app.toggle_account_batch_mode()
+                # 进出管理模式应保留已有公众号行和头像控件。
+                original_rows = {biz: widgets['row'] for biz, widgets in app._account_row_widgets.items()}
+                original_avatar = app._account_row_widgets['MzA==']['avatar_lbl']
+                app.account_manage_btn.invoke()
                 self.assertTrue(app.account_batch_mode)
                 self.assertEqual(app.account_batch_bar.winfo_manager(), 'pack')
                 self.assertEqual(app.account_manage_btn.cget('text'), '完成')
                 slaves = app.account_heading.master.pack_slaves()
                 self.assertEqual(slaves.index(app.account_batch_bar), slaves.index(app.account_heading) + 1)
                 self.assertEqual(len(app._account_row_widgets), 3)
-                for widgets in app._account_row_widgets.values():
-                    self.assertIsNotNone(widgets['cb'])
+                for biz, widgets in app._account_row_widgets.items():
+                    self.assertIs(widgets['row'], original_rows[biz])
+                    self.assertEqual(widgets['cb'].winfo_manager(), 'pack')
                     self.assertIsNotNone(widgets['cb_var'])
+                self.assertIs(app._account_row_widgets['MzA==']['avatar_lbl'], original_avatar)
                 self.assertEqual(app.account_batch_delete_btn.cget('state'), 'disabled')
                 self.assertEqual(app.account_batch_delete_btn.cget('text'), '删除 (0)')
 
@@ -522,6 +527,34 @@ class BatchAccountUITests(unittest.TestCase):
                 self.assertTrue(app._account_row_widgets['MzA==']['cb_var'].get())
                 self.assertEqual(app.account_batch_delete_btn.cget('state'), 'normal')
                 self.assertEqual(app.account_batch_delete_btn.cget('text'), '删除 (1)')
+
+                # 定时更新认证状态时，列表和操作栏无需重绘。
+                app._set_hovered_account('MzC==')
+                app.store.sync_accounts([{'biz': 'MzA==', 'nickname': '翠华闲谈', 'is_effective': False}])
+                with (
+                    patch.object(app.account_manage_btn, 'configure', wraps=app.account_manage_btn.configure) as manage_config,
+                    patch.object(app.account_batch_delete_btn, 'configure', wraps=app.account_batch_delete_btn.configure) as delete_config,
+                    patch.object(original_rows['MzA=='], 'configure', wraps=original_rows['MzA=='].configure) as row_config,
+                ):
+                    for _ in range(3):
+                        app._apply_refresh({}, 'MzA==')
+                    manage_config.assert_not_called()
+                    delete_config.assert_not_called()
+                    row_config.assert_not_called()
+
+                # 文章数发生变化时，原地更新数字并保留勾选和悬停。
+                app.store.merge('MzA==', [{'url': URL, 'title': '新文章', 'published': 1}])
+                app._apply_refresh({}, 'MzA==')
+                self.assertIs(app._account_row_widgets['MzA==']['row'], original_rows['MzA=='])
+                self.assertEqual(app._account_row_widgets['MzA==']['count_lbl'].cget('text'), '1')
+                self.assertTrue(app._account_row_widgets['MzA==']['cb_var'].get())
+                self.assertEqual(app._hovered_account_biz, 'MzC==')
+
+                # 改名导致排序变化时，也应保留原行。
+                app.store.sync_accounts([{'biz': 'MzA==', 'nickname': '鹤鸣测试号'}])
+                app._apply_refresh({}, 'MzA==')
+                self.assertIs(app.account_box.pack_slaves()[-1], original_rows['MzA=='])
+                self.assertEqual(app._account_row_widgets['MzA==']['name_lbl'].cget('text'), '鹤鸣测试号')
 
                 # 全选与取消全选
                 app.toggle_select_all_accounts()
@@ -543,6 +576,8 @@ class BatchAccountUITests(unittest.TestCase):
                 self.assertEqual(app.account_batch_bar.winfo_manager(), '')
                 remaining_bizs = [a['biz'] for a in app.store.accounts()]
                 self.assertEqual(remaining_bizs, ['MzC=='])
+                self.assertIs(app._account_row_widgets['MzC==']['row'], original_rows['MzC=='])
+                self.assertEqual(app._account_row_widgets['MzC==']['cb'].winfo_manager(), '')
 
                 # 再次进入再点「完成」退出，操作栏应正常收起
                 app.toggle_account_batch_mode()

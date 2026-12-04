@@ -1,8 +1,8 @@
 """应用版本与 GitHub 发布仓库元信息（全项目单一版本源）。"""
 
 APP_NAME = '公众号下载助手'
-APP_VERSION = '2.7.3'
-BUILD_NUMBER = '14'
+APP_VERSION = '2.7.4'
+BUILD_NUMBER = '15'
 
 GITHUB_OWNER = 'xiewuchen666'
 GITHUB_REPO = 'gongzhonghao-downloader'

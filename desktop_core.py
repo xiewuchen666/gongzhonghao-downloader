@@ -7,6 +7,7 @@ import queue
 import re
 import threading
 import time
+from collections import Counter
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -83,6 +84,10 @@ class LibraryStore:
     def accounts(self):
         with self.lock:
             return sorted((dict(a) for a in self.data['accounts'].values()), key=lambda a: a['name'])
+
+    def article_counts(self) -> Counter[str]:
+        with self.lock:
+            return Counter(item['biz'] for item in self.data['articles'].values())
 
     def delete_account(self, biz, remove_articles=True):
         """从本地文章库移除公众号及其文章索引（保留磁盘上已下载的文件）。"""

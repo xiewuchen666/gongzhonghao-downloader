@@ -166,6 +166,17 @@ def _build_page_tokens(current: int, total: int) -> list[int | str]:
     return [1, '…', current - 1, current, current + 1, '…', total]
 
 
+class AccountManagementButton(ctk.CTkButton):
+    """切换管理状态时保留悬停效果，跳过 CTk 默认的点击颜色动画。"""
+
+    def _clicked(self, event=None):  # CustomTkinter 5.x
+        self.invoke()
+
+    def _on_release(self, event=None):  # CustomTkinter 6.x
+        if self._mouse_inside:
+            self.invoke()
+
+
 class DesktopApp:
     """公众号下载助手 2.5 桌面主窗口。"""
 
@@ -212,7 +223,6 @@ class DesktopApp:
         self.status_filter = 'all'
         self.page = 1
         self.page_size = 12
-        self.account_signature: Any = None
         self.table_signature: Any = None
         self.download_signature: Any = None
         self._pager_signature: Any = None
@@ -520,7 +530,7 @@ class DesktopApp:
             hover_color=SIDE_HOVER,
             command=self.connection_guide,
         ).pack(side='right')
-        self.account_manage_btn = ctk.CTkButton(
+        self.account_manage_btn = AccountManagementButton(
             self.account_heading,
             text='管理',
             width=40,
@@ -536,9 +546,11 @@ class DesktopApp:
         self.account_manage_btn.pack(side='right', padx=(0, 4))
 
         # 批量删除公众号操作栏（仅在点击「管理」后显示）
-        self.account_batch_bar = ctk.CTkFrame(side, fg_color='#1B3A2F', bg_color=SIDE, corner_radius=8, height=34)
+        self.account_batch_bar = ctk.CTkFrame(
+            side, fg_color='#1B3A2F', bg_color=SIDE, corner_radius=8, width=204, height=34,
+        )
         self.account_batch_bar.pack_propagate(False)
-        self.account_batch_select_all_btn = ctk.CTkButton(
+        self.account_batch_select_all_btn = AccountManagementButton(
             self.account_batch_bar,
             text='全选',
             width=60,
@@ -552,7 +564,7 @@ class DesktopApp:
             command=self.toggle_select_all_accounts,
         )
         self.account_batch_select_all_btn.pack(side='left', padx=(6, 0), pady=5)
-        self.account_batch_delete_btn = ctk.CTkButton(
+        self.account_batch_delete_btn = AccountManagementButton(
             self.account_batch_bar,
             text='删除 (0)',
             width=78,
@@ -585,6 +597,9 @@ class DesktopApp:
         )
         self.account_box.pack(fill='both', expand=True, padx=10, pady=10)
         self.account_box._parent_frame.bind('<Leave>', self._on_account_box_leave, add='+')
+        self.account_empty_label = self.label(
+            self.account_box, '连接微信后，\n公众号会出现在这里。', size=12, color=SIDE_MUTED, justify='left',
+        )
 
         # ====== 右侧暖米白工作区 ======
         self.main = ctk.CTkFrame(self.root, corner_radius=0, fg_color=BG, bg_color=BG)
@@ -1800,103 +1815,97 @@ class DesktopApp:
             self.account_batch_mode = False
             self.batch_account_bizs.clear()
 
-        if accounts:
+        manage_text = '完成' if self.account_batch_mode else '管理'
+        manage_state = 'normal' if accounts else 'disabled'
+        if (self.account_manage_btn.cget('text') != manage_text
+                or self.account_manage_btn.cget('state') != manage_state):
             self.account_manage_btn.configure(
-                state='normal',
-                text='完成' if self.account_batch_mode else '管理',
-                text_color=SIDE_TEXT if self.account_batch_mode else SIDE_MUTED,
+                state=manage_state,
+                text=manage_text,
+                text_color=SIDE_TEXT if self.account_batch_mode else (SIDE_MUTED if accounts else '#5C7468'),
                 fg_color=SIDE_ACTIVE if self.account_batch_mode else SIDE,
                 hover_color=SIDE_ACTIVE if self.account_batch_mode else SIDE_HOVER,
             )
-        else:
-            self.account_manage_btn.configure(
-                state='disabled',
-                text='管理',
-                text_color='#5C7468',
-                fg_color=SIDE,
-                hover_color=SIDE_HOVER,
-            )
 
         if self.account_batch_mode:
+            selected_cnt = len(self.batch_account_bizs)
+            select_text = '取消全选' if selected_cnt == len(accounts) else '全选'
+            if self.account_batch_select_all_btn.cget('text') != select_text:
+                self.account_batch_select_all_btn.configure(text=select_text)
+            delete_text = f'删除 ({selected_cnt})'
+            if self.account_batch_delete_btn.cget('text') != delete_text:
+                self.account_batch_delete_btn.configure(
+                    text=delete_text,
+                    state='normal' if selected_cnt else 'disabled',
+                    fg_color=DANGER if selected_cnt else '#354F44',
+                    text_color='white' if selected_cnt else SIDE_MUTED,
+                )
             if self.account_batch_bar.winfo_manager() != 'pack':
                 self.account_batch_bar.pack(fill='x', padx=14, pady=(8, 0), after=self.account_heading)
-            total = len(accounts)
-            selected_cnt = len(self.batch_account_bizs)
-            all_selected = total > 0 and selected_cnt == total
-            self.account_batch_select_all_btn.configure(text='取消全选' if all_selected else '全选')
-            if selected_cnt > 0:
-                self.account_batch_delete_btn.configure(
-                    text=f'删除 ({selected_cnt})',
-                    state='normal',
-                    fg_color=DANGER,
-                    text_color='white',
-                )
-            else:
-                self.account_batch_delete_btn.configure(
-                    text='删除 (0)',
-                    state='disabled',
-                    fg_color='#354F44',
-                    text_color=SIDE_MUTED,
-                )
         elif self.account_batch_bar.winfo_manager() == 'pack':
             self.account_batch_bar.pack_forget()
 
-    def _apply_account_row_bg(self, widgets: dict[str, Any], bg: str, bold: Optional[bool] = None) -> None:
-        """同步更新侧栏公众号行及其子控件背景，彻底避免 macOS 深色模式 Canvas 灰块或旧底色残影。"""
+    def _sync_account_row_style(self, biz: str, widgets: dict[str, Any]) -> None:
+        """在现有行内切换复选框、按钮和高亮，只重绘变化的内容。"""
         row = widgets['row']
-        if not row.winfo_exists():
-            return
-        row.configure(fg_color=bg)
-        for key in ('name_lbl', 'count_lbl'):
-            lbl = widgets.get(key)
-            if lbl is not None and lbl.winfo_exists():
-                lbl.configure(bg=bg)
-        avatar_lbl = widgets.get('avatar_lbl')
-        if avatar_lbl is not None and avatar_lbl.winfo_exists():
+        cb = widgets['cb']
+        avatar_lbl = widgets['avatar_lbl']
+        name_lbl = widgets['name_lbl']
+        count_lbl = widgets['count_lbl']
+        del_btn = widgets['del_btn']
+        cb_var = widgets['cb_var']
+        hovered = biz == self._hovered_account_biz
+        checked = biz in self.batch_account_bizs
+        active = checked if self.account_batch_mode else biz == self.selected_biz
+        bg = SIDE_ACTIVE if active else (SIDE_HOVER if hovered else SIDE)
+
+        if row.cget('fg_color') != bg:
+            row.configure(fg_color=bg)
+            name_lbl.configure(bg=bg)
+            count_lbl.configure(bg=bg)
             avatar_lbl.configure(fg_color=bg, bg_color=bg)
             tk.Frame.configure(avatar_lbl, bg=bg)
-        cb = widgets.get('cb')
-        if cb is not None and cb.winfo_exists():
-            cb.configure(bg_color=bg)
+            # CTkFrame 已经同步子控件的画布底色，单独同步原生 Tk 容器。
             tk.Frame.configure(cb, bg=bg)
-        del_btn = widgets.get('del_btn')
-        if del_btn is not None and del_btn.winfo_exists():
-            del_btn.configure(fg_color=bg, bg_color=bg)
+            del_btn.configure(fg_color=bg)
             tk.Frame.configure(del_btn, bg=bg)
-        if bold is not None:
-            name_lbl = widgets.get('name_lbl')
-            if name_lbl is not None and name_lbl.winfo_exists():
-                name_lbl.configure(font=self._tk_font(13, bold=bold))
+
+        name_font = self._tk_font(13, bold=active)
+        if widgets['name_font'] != name_font:
+            name_lbl.configure(font=name_font)
+            widgets['name_font'] = name_font
+        if cb_var.get() != checked:
+            cb_var.set(checked)
+        if self.account_batch_mode and not cb.winfo_manager():
+            cb.pack(side='left', padx=(8, 4), before=avatar_lbl)
+            avatar_lbl.pack_configure(padx=(2, 7))
+        elif not self.account_batch_mode and cb.winfo_manager():
+            cb.pack_forget()
+            avatar_lbl.pack_configure(padx=(9, 8))
+
+        name = widgets['account']['name']
+        max_chars = 7 if self.account_batch_mode else 9
+        display_name = name[:max_chars] + ('…' if len(name) > max_chars else '')
+        if name_lbl.cget('text') != display_name:
+            name_lbl.configure(text=display_name)
+
+        show_delete = hovered and not self.account_batch_mode
+        if show_delete and not del_btn.winfo_manager():
+            count_lbl.pack_forget()
+            del_btn.pack(side='right', padx=(2, 6))
+        elif not show_delete and not count_lbl.winfo_manager():
+            del_btn.pack_forget()
+            count_lbl.pack(side='right', padx=(4, 10))
 
     def _set_hovered_account(self, biz: Optional[str]) -> None:
         """统一管理侧栏单行 Hover 状态，避免快速滑过或弹窗取消后残留阴影。"""
         prev = self._hovered_account_biz
         if prev == biz:
             return
-        if prev is not None and prev in self._account_row_widgets:
-            prev_widgets = self._account_row_widgets[prev]
-            prev_active = (prev in self.batch_account_bizs) if self.account_batch_mode else (prev == self.selected_biz)
-            self._apply_account_row_bg(prev_widgets, SIDE_ACTIVE if prev_active else SIDE)
-            if not self.account_batch_mode:
-                prev_db = prev_widgets.get('del_btn')
-                prev_cl = prev_widgets.get('count_lbl')
-                if prev_db is not None and prev_db.winfo_exists() and prev_db.winfo_manager() == 'pack':
-                    prev_db.pack_forget()
-                if prev_cl is not None and prev_cl.winfo_exists() and prev_cl.winfo_manager() != 'pack':
-                    prev_cl.pack(side='right', padx=(4, 10))
         self._hovered_account_biz = biz
-        if biz is not None and biz in self._account_row_widgets:
-            widgets = self._account_row_widgets[biz]
-            is_active = (biz in self.batch_account_bizs) if self.account_batch_mode else (biz == self.selected_biz)
-            if not is_active:
-                self._apply_account_row_bg(widgets, SIDE_HOVER)
-            if not self.account_batch_mode:
-                cl = widgets.get('count_lbl')
-                db = widgets.get('del_btn')
-                if cl is not None and cl.winfo_exists() and cl.winfo_manager() == 'pack':
-                    cl.pack_forget()
-                if db is not None and db.winfo_exists() and db.winfo_manager() != 'pack':
-                    db.pack(side='right', padx=(2, 6))
+        for changed_biz in (prev, biz):
+            if changed_biz is not None and changed_biz in self._account_row_widgets:
+                self._sync_account_row_style(changed_biz, self._account_row_widgets[changed_biz])
 
     def _on_account_box_leave(self, event: tk.Event) -> None:
         container = self.account_box._parent_frame
@@ -1908,17 +1917,7 @@ class DesktopApp:
     def _sync_account_row_styles(self) -> None:
         """原地更新侧栏公众号行的选中/勾选高亮，避免销毁重建导致闪屏。"""
         for biz, widgets in self._account_row_widgets.items():
-            if self.account_batch_mode:
-                checked = biz in self.batch_account_bizs
-                bg = SIDE_ACTIVE if checked else (SIDE_HOVER if biz == self._hovered_account_biz else SIDE)
-                self._apply_account_row_bg(widgets, bg, bold=checked)
-                cb_var = widgets.get('cb_var')
-                if cb_var is not None and cb_var.get() != checked:
-                    cb_var.set(checked)
-            else:
-                is_selected = biz == self.selected_biz
-                bg = SIDE_ACTIVE if is_selected else (SIDE_HOVER if biz == self._hovered_account_biz else SIDE)
-                self._apply_account_row_bg(widgets, bg, bold=is_selected)
+            self._sync_account_row_style(biz, widgets)
 
     def toggle_account_batch_mode(self) -> None:
         accounts = self.store.accounts()
@@ -1928,7 +1927,6 @@ class DesktopApp:
         self._hovered_account_biz = None
         self.account_batch_mode = not self.account_batch_mode
         self.batch_account_bizs.clear()
-        self.account_signature = None
         self._render_accounts()
 
     def toggle_account_batch_item(self, biz: str, checked: Optional[bool] = None) -> None:
@@ -1939,196 +1937,169 @@ class DesktopApp:
             self.batch_account_bizs.add(biz)
         else:
             self.batch_account_bizs.discard(biz)
-        self._sync_account_row_styles()
         self._update_account_batch_bar()
+        self._sync_account_row_styles()
 
     def toggle_select_all_accounts(self) -> None:
         accounts = self.store.accounts()
         all_bizs = {a['biz'] for a in accounts}
-        if all_bizs and len(self.batch_account_bizs) == len(all_bizs):
+        if self.batch_account_bizs == all_bizs:
             self.batch_account_bizs.clear()
         else:
             self.batch_account_bizs = set(all_bizs)
-        self._sync_account_row_styles()
         self._update_account_batch_bar(accounts)
+        self._sync_account_row_styles()
 
     def _render_accounts(self) -> None:
         accounts = self.store.accounts()
-        counts_map = {a['biz']: len(self.store.articles(a['biz'])) for a in accounts}
+        counts = self.store.article_counts()
         auto_pick_biz: Optional[str] = None
         if not self.selected_biz and accounts:
             saved = self.store.settings().get('selected_biz')
             preferred = next((a for a in accounts if a['biz'] == saved), None)
             if preferred is None:
-                preferred = max(accounts, key=lambda a: counts_map[a['biz']])
+                preferred = max(accounts, key=lambda a: counts[a['biz']])
             auto_pick_biz = preferred['biz']
             self.selected_biz = auto_pick_biz
             self.store.set_setting('selected_biz', auto_pick_biz)
             self.scan_state = self.scan_states.get(auto_pick_biz, {})
 
         self._update_account_batch_bar(accounts)
+        valid_bizs = {account['biz'] for account in accounts}
+        for biz in self._account_row_widgets.keys() - valid_bizs:
+            self._account_row_widgets.pop(biz)['row'].destroy()
+        if self._hovered_account_biz not in valid_bizs:
+            self._hovered_account_biz = None
 
-        # 签名只包含结构性数据（模式/列表/名称/数量），切换选中项走原地高亮，避免整栏重建闪烁
-        signature = (
-            self.account_batch_mode,
-            tuple((a['biz'], a['name'], a.get('effective'), counts_map[a['biz']]) for a in accounts),
-        )
-        if signature == self.account_signature:
-            self._sync_account_row_styles()
-            if auto_pick_biz:
-                self.table_signature = None
-                self._render_rows()
-                self.root.after(10, self._refresh_once)
-            return
-        self.account_signature = signature
-        self._hovered_account_biz = None
-        self._account_row_widgets.clear()
+        if accounts and self.account_empty_label.winfo_manager():
+            self.account_empty_label.pack_forget()
+        elif not accounts and not self.account_empty_label.winfo_manager():
+            self.account_empty_label.pack(anchor='w', padx=12, pady=12)
 
-        for child in self.account_box.winfo_children():
-            child.destroy()
-
-        if not accounts:
-            self.label(
-                self.account_box,
-                '连接微信后，\n公众号会出现在这里。',
-                size=12,
-                color=SIDE_MUTED,
-                justify='left',
-            ).pack(anchor='w', padx=12, pady=12)
-
+        rows = []
         for account in accounts:
             biz = account['biz']
-            count_val = counts_map[biz]
-            is_active = (biz in self.batch_account_bizs) if self.account_batch_mode else (biz == self.selected_biz)
-            base_bg = SIDE_ACTIVE if is_active else SIDE
+            widgets = self._account_row_widgets.get(biz)
+            if widgets is None:
+                widgets = self._build_account_row(account)
+                self._account_row_widgets[biz] = widgets
+                widgets['row'].pack(fill='x', pady=2, padx=2)
+            elif widgets['account']['name'] != account['name']:
+                widgets['avatar_lbl'].configure(image=self.icons.avatar(biz, account['name'], 22))
+            widgets['account'] = account
+            count_text = str(counts[biz]) if counts[biz] else ''
+            if widgets['count_lbl'].cget('text') != count_text:
+                widgets['count_lbl'].configure(text=count_text)
+            self._sync_account_row_style(biz, widgets)
+            rows.append(widgets['row'])
 
-            row = ctk.CTkFrame(self.account_box, fg_color=base_bg, bg_color=SIDE, corner_radius=8, height=38)
-            row.pack(fill='x', pady=2, padx=2)
-            row.pack_propagate(False)
-
-            cb_var: Optional[tk.BooleanVar] = None
-            cb: Optional[ctk.CTkCheckBox] = None
-            if self.account_batch_mode:
-                cb_var = tk.BooleanVar(value=is_active)
-                cb = ctk.CTkCheckBox(
-                    row,
-                    text='',
-                    variable=cb_var,
-                    width=18,
-                    height=18,
-                    checkbox_width=16,
-                    checkbox_height=16,
-                    corner_radius=4,
-                    fg_color=GREEN,
-                    hover_color=GREEN_HOVER,
-                    border_color=SIDE_MUTED,
-                    bg_color=base_bg,
-                    command=lambda b=biz, v=cb_var: self.toggle_account_batch_item(b, v.get()),
-                )
-                cb.pack(side='left', padx=(8, 4))
-                avatar_pad = (2, 7)
-                max_chars = 7
-            else:
-                avatar_pad = (9, 8)
-                max_chars = 9
-
-            avatar_lbl = ctk.CTkLabel(
-                row,
-                text='',
-                image=self.icons.avatar(biz, account['name'], 22),
-                width=22,
-                height=22,
-                fg_color=base_bg,
-                bg_color=base_bg,
-            )
-            avatar_lbl.pack(side='left', padx=avatar_pad)
-
-            display_name = account['name'][:max_chars] + ('…' if len(account['name']) > max_chars else '')
-            name_lbl = tk.Label(
-                row,
-                text=display_name,
-                font=self._tk_font(13, bold=is_active),
-                fg=SIDE_TEXT,
-                bg=base_bg,
-                anchor='w',
-                bd=0,
-                highlightthickness=0,
-                padx=0,
-                pady=0,
-            )
-            name_lbl.pack(side='left', fill='x', expand=True)
-
-            # 默认显示文章总数，普通模式下 Hover 时切换为柔和的移除按钮
-            count_lbl = tk.Label(
-                row,
-                text=str(count_val) if count_val else '',
-                font=self._tk_font(11),
-                fg=SIDE_MUTED,
-                bg=base_bg,
-                bd=0,
-                highlightthickness=0,
-                padx=0,
-                pady=0,
-            )
-            count_lbl.pack(side='right', padx=(4, 10))
-
-            del_btn: Optional[ctk.CTkButton] = None
-            if not self.account_batch_mode:
-                del_btn = ctk.CTkButton(
-                    row,
-                    text='',
-                    image=self.icons.get('close', SIDE_MUTED, 11),
-                    width=22,
-                    height=22,
-                    corner_radius=6,
-                    fg_color=base_bg,
-                    bg_color=base_bg,
-                    hover_color=DANGER_HOVER,
-                    command=lambda a=account: self.delete_account(a),
-                )
-
-            row_widgets = {
-                'row': row,
-                'cb': cb,
-                'avatar_lbl': avatar_lbl,
-                'name_lbl': name_lbl,
-                'count_lbl': count_lbl,
-                'del_btn': del_btn,
-                'cb_var': cb_var,
-            }
-            self._account_row_widgets[biz] = row_widgets
-
-            def on_row_enter(_event: tk.Event, b: str = biz) -> None:
-                self._set_hovered_account(b)
-
-            def on_row_leave(event: tk.Event, r: ctk.CTkFrame = row, b: str = biz) -> None:
-                target = r.winfo_containing(event.x_root, event.y_root)
-                if _is_descendant(target, r):
-                    return
-                if self._hovered_account_biz == b:
-                    self._set_hovered_account(None)
-
-            hover_targets: list[Any] = [row, avatar_lbl, name_lbl, count_lbl]
-            if cb is not None:
-                hover_targets.append(cb)
-            if del_btn is not None:
-                hover_targets.append(del_btn)
-            for w in hover_targets:
-                w.bind('<Enter>', on_row_enter)
-                w.bind('<Leave>', on_row_leave)
-
-            if self.account_batch_mode:
-                for w in (row, avatar_lbl, name_lbl, count_lbl):
-                    w.bind('<Button-1>', lambda _, b=biz: self.toggle_account_batch_item(b))
-            else:
-                for w in (row, avatar_lbl, name_lbl, count_lbl):
-                    w.bind('<Button-1>', lambda _, b=biz: self.select_account(b))
+        if rows and self.account_box.pack_slaves() != rows:
+            # 保留现有控件，只在新增或改名影响排序时调整位置。
+            for index in range(len(rows) - 2, -1, -1):
+                rows[index].pack_configure(before=rows[index + 1])
 
         if auto_pick_biz:
             self.table_signature = None
             if self.view == 'library':
                 self._render_rows()
             self.root.after(10, self._refresh_once)
+
+    def _build_account_row(self, account: dict[str, Any]) -> dict[str, Any]:
+        biz = account['biz']
+        row = ctk.CTkFrame(self.account_box, fg_color=SIDE, bg_color=SIDE, corner_radius=8, height=38)
+        row.pack_propagate(False)
+
+        cb_var = tk.BooleanVar(master=row, value=False)
+        cb = ctk.CTkCheckBox(
+            row,
+            text='',
+            variable=cb_var,
+            width=18,
+            height=18,
+            checkbox_width=16,
+            checkbox_height=16,
+            corner_radius=4,
+            fg_color=GREEN,
+            hover_color=GREEN_HOVER,
+            border_color=SIDE_MUTED,
+            bg_color=SIDE,
+            command=lambda: self.toggle_account_batch_item(biz, cb_var.get()),
+        )
+        avatar_lbl = ctk.CTkLabel(
+            row,
+            text='',
+            image=self.icons.avatar(biz, account['name'], 22),
+            width=22,
+            height=22,
+            fg_color=SIDE,
+            bg_color=SIDE,
+        )
+        avatar_lbl.pack(side='left', padx=(9, 8))
+
+        name_font = self._tk_font(13)
+        name_lbl = tk.Label(
+            row,
+            font=name_font,
+            fg=SIDE_TEXT,
+            bg=SIDE,
+            anchor='w',
+            bd=0,
+            highlightthickness=0,
+            padx=0,
+            pady=0,
+        )
+        name_lbl.pack(side='left', fill='x', expand=True)
+
+        count_lbl = tk.Label(
+            row,
+            font=self._tk_font(11),
+            fg=SIDE_MUTED,
+            bg=SIDE,
+            bd=0,
+            highlightthickness=0,
+            padx=0,
+            pady=0,
+        )
+        count_lbl.pack(side='right', padx=(4, 10))
+
+        del_btn = ctk.CTkButton(
+            row,
+            text='',
+            image=self.icons.get('close', SIDE_MUTED, 11),
+            width=22,
+            height=22,
+            corner_radius=6,
+            fg_color=SIDE,
+            bg_color=SIDE,
+            hover_color=DANGER_HOVER,
+            command=lambda: self.delete_account(self._account_row_widgets[biz]['account']),
+        )
+
+        def on_row_enter(_event: tk.Event) -> None:
+            self._set_hovered_account(biz)
+
+        def on_row_leave(event: tk.Event) -> None:
+            target = row.winfo_containing(event.x_root, event.y_root)
+            if not _is_descendant(target, row) and self._hovered_account_biz == biz:
+                self._set_hovered_account(None)
+
+        for widget in (row, avatar_lbl, name_lbl, count_lbl, cb, del_btn):
+            widget.bind('<Enter>', on_row_enter)
+            widget.bind('<Leave>', on_row_leave)
+        for widget in (row, avatar_lbl, name_lbl, count_lbl):
+            widget.bind('<Button-1>', lambda _: self.select_account(biz))
+
+        return {
+            'account': account,
+            'row': row,
+            'cb': cb,
+            'avatar_lbl': avatar_lbl,
+            'name_lbl': name_lbl,
+            'name_font': name_font,
+            'count_lbl': count_lbl,
+            'del_btn': del_btn,
+            'cb_var': cb_var,
+        }
 
     def _remove_accounts(self, targets: list[dict[str, Any]]) -> None:
         """统一执行单个或批量移除公众号：预先切换选中项，单次重绘避免闪屏。"""
@@ -2163,7 +2134,6 @@ class DesktopApp:
                 self.selected_biz = None
                 self.scan_state = {}
 
-        self.account_signature = None
         self.download_signature = None
         self._redraw()
 
