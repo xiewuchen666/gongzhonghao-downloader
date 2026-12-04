@@ -426,4 +426,112 @@ class GuardTests(unittest.TestCase):
             self.assertIsNone(engine.guard_connection)
 
 
+class BatchAccountUITests(unittest.TestCase):
+    def test_manage_button_toggles_batch_bar_selection_and_delete(self):
+        import tkinter as tk
+        import customtkinter as ctk
+        import desktop_ui
+
+        try:
+            root = ctk.CTk()
+        except tk.TclError as exc:
+            self.skipTest(f'Tk display unavailable: {exc}')
+        root.withdraw()
+
+        deleted_bizs: list[str] = []
+
+        class StubEngine:
+            def __init__(self, data_dir, output_dir, notify=None, log=None):
+                self.connected = False
+
+            def start(self):
+                pass
+
+            def close(self):
+                pass
+
+            def status(self):
+                return {'connected': False}
+
+            def accounts(self):
+                return []
+
+            def scan(self, biz):
+                return {}
+
+            def delete_account(self, biz):
+                deleted_bizs.append(biz)
+
+        with tempfile.TemporaryDirectory() as d:
+            store_seed = LibraryStore(Path(d) / 'library.json')
+            store_seed.sync_accounts([
+                {'biz': 'MzA==', 'nickname': '翠华闲谈', 'is_effective': True},
+                {'biz': 'MzB==', 'nickname': '老谢巨有才', 'is_effective': True},
+                {'biz': 'MzC==', 'nickname': '英子的影', 'is_effective': True},
+            ])
+            with patch.object(desktop_ui.DesktopApp, 'run', lambda self, fn, *a, **kw: None):
+                app = desktop_ui.DesktopApp(root, data_dir=d, engine_factory=StubEngine)
+            try:
+                app._render_accounts()
+                self.assertFalse(app.account_batch_mode)
+                self.assertEqual(app.account_batch_bar.winfo_manager(), '')
+                self.assertEqual(app.account_manage_btn.cget('text'), '管理')
+
+                # 点击「管理」进入批量选择模式（此前 pack(before=account_box) 会抛 TclError 中断）
+                app.toggle_account_batch_mode()
+                self.assertTrue(app.account_batch_mode)
+                self.assertEqual(app.account_batch_bar.winfo_manager(), 'pack')
+                self.assertEqual(app.account_manage_btn.cget('text'), '完成')
+                slaves = app.account_heading.master.pack_slaves()
+                self.assertEqual(slaves.index(app.account_batch_bar), slaves.index(app.account_heading) + 1)
+                self.assertEqual(len(app._account_row_widgets), 3)
+                for widgets in app._account_row_widgets.values():
+                    self.assertIsNotNone(widgets['cb'])
+                    self.assertIsNotNone(widgets['cb_var'])
+                self.assertEqual(app.account_batch_delete_btn.cget('state'), 'disabled')
+                self.assertEqual(app.account_batch_delete_btn.cget('text'), '删除 (0)')
+
+                # 单项勾选
+                app.toggle_account_batch_item('MzA==')
+                self.assertEqual(app.batch_account_bizs, {'MzA=='})
+                self.assertTrue(app._account_row_widgets['MzA==']['cb_var'].get())
+                self.assertEqual(app.account_batch_delete_btn.cget('state'), 'normal')
+                self.assertEqual(app.account_batch_delete_btn.cget('text'), '删除 (1)')
+
+                # 全选与取消全选
+                app.toggle_select_all_accounts()
+                self.assertEqual(app.batch_account_bizs, {'MzA==', 'MzB==', 'MzC=='})
+                self.assertEqual(app.account_batch_select_all_btn.cget('text'), '取消全选')
+                self.assertEqual(app.account_batch_delete_btn.cget('text'), '删除 (3)')
+
+                app.toggle_select_all_accounts()
+                self.assertEqual(app.batch_account_bizs, set())
+                self.assertEqual(app.account_batch_select_all_btn.cget('text'), '全选')
+                self.assertEqual(app.account_batch_delete_btn.cget('state'), 'disabled')
+
+                # 批量删除两个公众号
+                app.toggle_account_batch_item('MzA==')
+                app.toggle_account_batch_item('MzB==')
+                with patch('desktop_ui.show_confirm_modal', return_value=True):
+                    app.delete_selected_accounts()
+                self.assertFalse(app.account_batch_mode)
+                self.assertEqual(app.account_batch_bar.winfo_manager(), '')
+                remaining_bizs = [a['biz'] for a in app.store.accounts()]
+                self.assertEqual(remaining_bizs, ['MzC=='])
+
+                # 再次进入再点「完成」退出，操作栏应正常收起
+                app.toggle_account_batch_mode()
+                self.assertEqual(app.account_batch_bar.winfo_manager(), 'pack')
+                app.toggle_account_batch_mode()
+                self.assertEqual(app.account_batch_bar.winfo_manager(), '')
+                self.assertEqual(app.account_manage_btn.cget('text'), '管理')
+            finally:
+                app.closed = True
+                app.exports.close()
+                try:
+                    root.destroy()
+                except tk.TclError:
+                    pass
+
+
 if __name__=='__main__':unittest.main()

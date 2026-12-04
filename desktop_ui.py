@@ -372,11 +372,11 @@ class DesktopApp:
 
         ctk.CTkFrame(side, height=1, fg_color=SIDE_LINE).pack(fill='x', padx=20, pady=18)
 
-        account_heading = ctk.CTkFrame(side, fg_color='transparent')
-        account_heading.pack(fill='x', padx=20)
-        self.label(account_heading, '我的公众号', size=12, color=SIDE_MUTED).pack(side='left')
+        self.account_heading = ctk.CTkFrame(side, fg_color='transparent')
+        self.account_heading.pack(fill='x', padx=20)
+        self.label(self.account_heading, '我的公众号', size=12, color=SIDE_MUTED).pack(side='left')
         ctk.CTkButton(
-            account_heading,
+            self.account_heading,
             text='',
             image=self.icons.get('plus', SIDE_MUTED, 15),
             width=26,
@@ -387,7 +387,7 @@ class DesktopApp:
             command=self.connection_guide,
         ).pack(side='right')
         self.account_manage_btn = ctk.CTkButton(
-            account_heading,
+            self.account_heading,
             text='管理',
             width=40,
             height=24,
@@ -1471,8 +1471,8 @@ class DesktopApp:
             )
 
         if self.account_batch_mode:
-            if not self.account_batch_bar.winfo_ismapped():
-                self.account_batch_bar.pack(fill='x', padx=14, pady=(8, 0), before=self.account_box)
+            if self.account_batch_bar.winfo_manager() != 'pack':
+                self.account_batch_bar.pack(fill='x', padx=14, pady=(8, 0), after=self.account_heading)
             total = len(accounts)
             selected_cnt = len(self.batch_account_bizs)
             all_selected = total > 0 and selected_cnt == total
@@ -1491,7 +1491,7 @@ class DesktopApp:
                     fg_color='#354F44',
                     text_color=SIDE_MUTED,
                 )
-        elif self.account_batch_bar.winfo_ismapped():
+        elif self.account_batch_bar.winfo_manager() == 'pack':
             self.account_batch_bar.pack_forget()
 
     def _apply_account_row_bg(self, widgets: dict[str, Any], bg: str, bold: Optional[bool] = None) -> None:
@@ -1502,6 +1502,9 @@ class DesktopApp:
             lbl = widgets.get(key)
             if lbl is not None:
                 lbl.configure(fg_color=bg, bg_color=bg)
+        cb = widgets.get('cb')
+        if cb is not None:
+            cb.configure(bg_color=bg)
         if bold is not None:
             widgets['name_lbl'].configure(font=(FONT, 13, 'bold' if bold else 'normal'))
 
@@ -1603,6 +1606,7 @@ class DesktopApp:
             row.pack_propagate(False)
 
             cb_var: Optional[tk.BooleanVar] = None
+            cb: Optional[ctk.CTkCheckBox] = None
             if self.account_batch_mode:
                 cb_var = tk.BooleanVar(value=is_active)
                 cb = ctk.CTkCheckBox(
@@ -1616,6 +1620,7 @@ class DesktopApp:
                     fg_color=GREEN,
                     hover_color=GREEN_HOVER,
                     border_color=SIDE_MUTED,
+                    bg_color=base_bg,
                     command=lambda b=biz, v=cb_var: self.toggle_account_batch_item(b, v.get()),
                 )
                 cb.pack(side='left', padx=(8, 4))
@@ -1647,6 +1652,7 @@ class DesktopApp:
 
             row_widgets = {
                 'row': row,
+                'cb': cb,
                 'avatar_lbl': avatar_lbl,
                 'name_lbl': name_lbl,
                 'count_lbl': count_lbl,
@@ -1666,9 +1672,11 @@ class DesktopApp:
                         return
                     self._apply_account_row_bg(rw, SIDE_ACTIVE if b in self.batch_account_bizs else SIDE)
 
-                for w in (row, avatar_lbl, name_lbl, count_lbl):
+                hover_targets: tuple[Any, ...] = (row, cb, avatar_lbl, name_lbl, count_lbl) if cb is not None else (row, avatar_lbl, name_lbl, count_lbl)
+                for w in hover_targets:
                     w.bind('<Enter>', on_batch_enter)
                     w.bind('<Leave>', on_batch_leave)
+                for w in (row, avatar_lbl, name_lbl, count_lbl):
                     w.bind('<Button-1>', lambda _, b=biz: self.toggle_account_batch_item(b))
             else:
                 del_btn = ctk.CTkButton(
