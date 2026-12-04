@@ -42,5 +42,6 @@ app = BUNDLE(
         'CFBundleShortVersionString': APP_VERSION,
         'CFBundleVersion': BUILD_NUMBER,
         'NSHighResolutionCapable': True,
+        'NSRequiresAquaSystemAppearance': True,
     },
 )

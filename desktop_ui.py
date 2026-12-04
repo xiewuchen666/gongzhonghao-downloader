@@ -217,7 +217,11 @@ class DesktopApp:
         self.download_signature: Any = None
         self._pager_signature: Any = None
         self._account_row_widgets: dict[str, dict[str, Any]] = {}
+        self._nav_widgets: dict[str, dict[str, Any]] = {}
+        self._hovered_nav_key: Optional[str] = None
         self._hovered_account_biz: Optional[str] = None
+        self._hovered_article_id: Optional[str] = None
+        self._article_row_widgets: dict[str, dict[str, Any]] = {}
         self._active_task_bars: list[ctk.CTkProgressBar] = []
         self.account_batch_mode = False
         self.batch_account_bizs: set[str] = set()
@@ -264,6 +268,31 @@ class DesktopApp:
         self.show_view('library')
         self.run(self.engine.start)
 
+    @staticmethod
+    def _resolve_bg(widget: Optional[tk.Misc]) -> Optional[str]:
+        """向上解析父容器的实体背景色，消除 CustomTkinter 透明背景在 macOS 深色系统下的灰块闪烁。"""
+        cur = widget
+        while cur is not None:
+            if isinstance(cur, (ctk.CTkBaseClass, ctk.CTk, ctk.CTkToplevel, ctk.CTkScrollableFrame)):
+                try:
+                    fg = cur.cget('fg_color')
+                except Exception:
+                    fg = None
+                if isinstance(fg, str) and fg and fg != 'transparent':
+                    return fg
+            cur = getattr(cur, 'master', None)
+        return None
+
+    def _box(self, parent: tk.Misc, **kwargs: Any) -> ctk.CTkFrame:
+        """创建继承父级实体底色的无圆角布局容器（替代易闪烁的 fg_color='transparent'）。"""
+        parent_bg = self._resolve_bg(parent) or BG
+        fg = kwargs.pop('fg_color', None)
+        if not fg or fg == 'transparent':
+            fg = parent_bg
+        kwargs.setdefault('bg_color', parent_bg)
+        kwargs.setdefault('corner_radius', 0)
+        return ctk.CTkFrame(parent, fg_color=fg, **kwargs)
+
     def _tk_font(self, size: int, bold: bool = False) -> tuple[Any, ...]:
         """按当前窗口缩放换算原生 tk.Label 像素字号，保持与 CTkLabel 一致。"""
         try:
@@ -274,7 +303,13 @@ class DesktopApp:
         return (FONT, px, 'bold') if bold else (FONT, px)
 
     def label(self, parent: tk.Misc, text: str = '', size: int = 13, color: str = INK, bold: bool = False, **kwargs: Any) -> ctk.CTkLabel:
-        """创建统一字体的文本标签。"""
+        """创建统一字体的文本标签（默认继承父容器实体底色，杜绝透明画布残影）。"""
+        parent_bg = self._resolve_bg(parent)
+        fg = kwargs.get('fg_color')
+        if (fg is None or fg == 'transparent') and parent_bg:
+            kwargs['fg_color'] = parent_bg
+        if ('bg_color' not in kwargs or kwargs['bg_color'] == 'transparent') and parent_bg:
+            kwargs['bg_color'] = parent_bg
         return ctk.CTkLabel(
             parent,
             text=text,
@@ -307,6 +342,10 @@ class DesktopApp:
             fg, hover, tc, bw, bc = WHITE, SURFACE_HOVER, INK, 1, LINE
             icon_color = INK
 
+        parent_bg = self._resolve_bg(parent)
+        if parent_bg and ('bg_color' not in kwargs or kwargs['bg_color'] == 'transparent'):
+            kwargs['bg_color'] = parent_bg
+
         image = self.icons.get(icon_name, icon_color, icon_size) if icon_name else None
         display_text = f' {text}' if (image and text) else text
         return ctk.CTkButton(
@@ -327,62 +366,146 @@ class DesktopApp:
             **kwargs,
         )
 
+    def _build_nav_item(self, parent: ctk.CTkFrame, key: str, title: str, icon_name: str, bottom: bool = False) -> None:
+        """构建无嵌套 CTkButton 点击闪烁的侧栏导航项（与公众号行同构：单层圆角行 + 原生 tk.Label）。"""
+        nav_row = ctk.CTkFrame(parent, fg_color=SIDE, bg_color=SIDE, corner_radius=8, height=40)
+        if bottom:
+            nav_row.pack(side='bottom', fill='x', padx=14)
+        else:
+            nav_row.pack(fill='x', padx=14, pady=3)
+        nav_row.pack_propagate(False)
+
+        icon_lbl = ctk.CTkLabel(
+            nav_row,
+            text='',
+            image=self.icons.get(icon_name, SIDE_TEXT, 16),
+            width=18,
+            height=18,
+            fg_color=SIDE,
+            bg_color=SIDE,
+        )
+        icon_lbl.pack(side='left', padx=(14, 10))
+
+        title_lbl = tk.Label(
+            nav_row,
+            text=title,
+            font=self._tk_font(14),
+            fg=SIDE_TEXT,
+            bg=SIDE,
+            anchor='w',
+            bd=0,
+            highlightthickness=0,
+            padx=0,
+            pady=0,
+        )
+        title_lbl.pack(side='left', fill='x', expand=True)
+
+        badge: Optional[ctk.CTkLabel] = None
+        if key == 'downloads':
+            badge = ctk.CTkLabel(
+                nav_row,
+                text='',
+                font=(FONT, 11, 'bold'),
+                text_color='white',
+                fg_color=GREEN,
+                bg_color=SIDE,
+                corner_radius=10,
+                width=22,
+                height=20,
+            )
+            self.downloads_badge = badge
+
+        self.nav_rows[key] = nav_row
+        self._nav_widgets[key] = {
+            'row': nav_row,
+            'icon_lbl': icon_lbl,
+            'title_lbl': title_lbl,
+            'badge': badge,
+        }
+
+        def on_enter(_e: tk.Event, k: str = key) -> None:
+            self._set_hovered_nav(k)
+
+        def on_leave(e: tk.Event, r: ctk.CTkFrame = nav_row, k: str = key) -> None:
+            target = r.winfo_containing(e.x_root, e.y_root)
+            if _is_descendant(target, r):
+                return
+            if self._hovered_nav_key == k:
+                self._set_hovered_nav(None)
+
+        targets: list[Any] = [nav_row, icon_lbl, title_lbl]
+        if badge is not None:
+            targets.append(badge)
+        for w in targets:
+            w.bind('<Enter>', on_enter)
+            w.bind('<Leave>', on_leave)
+            w.bind('<Button-1>', lambda _, k=key: self.show_view(k))
+
+    def _apply_nav_row_bg(self, key: str, bg: str, bold: Optional[bool] = None) -> None:
+        widgets = self._nav_widgets.get(key)
+        if not widgets:
+            return
+        row = widgets['row']
+        if not row.winfo_exists():
+            return
+        row.configure(fg_color=bg)
+        icon_lbl = widgets['icon_lbl']
+        if icon_lbl.winfo_exists():
+            icon_lbl.configure(fg_color=bg, bg_color=bg)
+            tk.Frame.configure(icon_lbl, bg=bg)
+        title_lbl = widgets['title_lbl']
+        if title_lbl.winfo_exists():
+            title_lbl.configure(bg=bg)
+            if bold is not None:
+                title_lbl.configure(font=self._tk_font(14, bold=bold))
+        badge = widgets.get('badge')
+        if badge is not None and badge.winfo_exists():
+            badge.configure(bg_color=bg)
+            tk.Frame.configure(badge, bg=bg)
+
+    def _set_hovered_nav(self, key: Optional[str]) -> None:
+        prev = self._hovered_nav_key
+        if prev == key:
+            return
+        if prev is not None and prev in self._nav_widgets:
+            prev_active = prev == self.view
+            self._apply_nav_row_bg(prev, SIDE_ACTIVE if prev_active else SIDE)
+        self._hovered_nav_key = key
+        if key is not None and key in self._nav_widgets and key != self.view:
+            self._apply_nav_row_bg(key, SIDE_HOVER)
+
+    def _on_side_leave(self, event: tk.Event) -> None:
+        target = self.side.winfo_containing(event.x_root, event.y_root)
+        if _is_descendant(target, self.side):
+            return
+        self._set_hovered_nav(None)
+        self._set_hovered_account(None)
+
     def _build(self) -> None:
         self.root.grid_columnconfigure(1, weight=1)
         self.root.grid_rowconfigure(0, weight=1)
 
         # ====== 左侧深森绿导航栏 ======
-        side = ctk.CTkFrame(self.root, width=232, corner_radius=0, fg_color=SIDE)
+        side = ctk.CTkFrame(self.root, width=232, corner_radius=0, fg_color=SIDE, bg_color=SIDE)
         side.grid(row=0, column=0, sticky='nsew')
         side.grid_propagate(False)
+        side.bind('<Leave>', self._on_side_leave, add='+')
+        self.side = side
 
         # Windows 原生标题栏已展示应用图标与名称，侧栏顶部改为克制的分组标题，避免上下重复
         self.label(side, '工作台', size=12, color=SIDE_MUTED).pack(anchor='w', padx=20, pady=(20, 8))
 
         self.nav_rows: dict[str, ctk.CTkFrame] = {}
-        self.nav_buttons: dict[str, ctk.CTkButton] = {}
         for key, title, icon_name in [
             ('library', '文章库', 'library'),
             ('links', '链接下载', 'link'),
             ('downloads', '下载中心', 'download'),
         ]:
-            nav_row = ctk.CTkFrame(side, fg_color='transparent', corner_radius=8, height=42)
-            nav_row.pack(fill='x', padx=14, pady=3)
-            nav_row.pack_propagate(False)
+            self._build_nav_item(side, key, title, icon_name)
 
-            nav_btn = ctk.CTkButton(
-                nav_row,
-                text=f'  {title}',
-                image=self.icons.get(icon_name, SIDE_TEXT, 16),
-                compound='left',
-                anchor='w',
-                command=lambda k=key: self.show_view(k),
-                height=40,
-                fg_color='transparent',
-                hover_color=SIDE_HOVER,
-                text_color=SIDE_TEXT,
-                corner_radius=8,
-                font=(FONT, 14),
-            )
-            nav_btn.pack(side='left', fill='both', expand=True)
-            self.nav_rows[key] = nav_row
-            self.nav_buttons[key] = nav_btn
+        ctk.CTkFrame(side, height=1, fg_color=SIDE_LINE, bg_color=SIDE, corner_radius=0).pack(fill='x', padx=20, pady=18)
 
-            if key == 'downloads':
-                self.downloads_badge = ctk.CTkLabel(
-                    nav_row,
-                    text='',
-                    font=(FONT, 11, 'bold'),
-                    text_color='white',
-                    fg_color=GREEN,
-                    corner_radius=10,
-                    width=22,
-                    height=20,
-                )
-
-        ctk.CTkFrame(side, height=1, fg_color=SIDE_LINE).pack(fill='x', padx=20, pady=18)
-
-        self.account_heading = ctk.CTkFrame(side, fg_color='transparent')
+        self.account_heading = self._box(side)
         self.account_heading.pack(fill='x', padx=20)
         self.label(self.account_heading, '我的公众号', size=12, color=SIDE_MUTED).pack(side='left')
         ctk.CTkButton(
@@ -392,7 +515,8 @@ class DesktopApp:
             width=26,
             height=26,
             corner_radius=6,
-            fg_color='transparent',
+            fg_color=SIDE,
+            bg_color=SIDE,
             hover_color=SIDE_HOVER,
             command=self.connection_guide,
         ).pack(side='right')
@@ -402,7 +526,8 @@ class DesktopApp:
             width=40,
             height=24,
             corner_radius=6,
-            fg_color='transparent',
+            fg_color=SIDE,
+            bg_color=SIDE,
             hover_color=SIDE_HOVER,
             text_color=SIDE_MUTED,
             font=(FONT, 11),
@@ -411,7 +536,7 @@ class DesktopApp:
         self.account_manage_btn.pack(side='right', padx=(0, 4))
 
         # 批量删除公众号操作栏（仅在点击「管理」后显示）
-        self.account_batch_bar = ctk.CTkFrame(side, fg_color='#1B3A2F', corner_radius=8, height=34)
+        self.account_batch_bar = ctk.CTkFrame(side, fg_color='#1B3A2F', bg_color=SIDE, corner_radius=8, height=34)
         self.account_batch_bar.pack_propagate(False)
         self.account_batch_select_all_btn = ctk.CTkButton(
             self.account_batch_bar,
@@ -419,7 +544,8 @@ class DesktopApp:
             width=60,
             height=24,
             corner_radius=6,
-            fg_color='transparent',
+            fg_color='#1B3A2F',
+            bg_color='#1B3A2F',
             hover_color=SIDE_HOVER,
             text_color=SIDE_TEXT,
             font=(FONT, 11),
@@ -433,6 +559,7 @@ class DesktopApp:
             height=24,
             corner_radius=6,
             fg_color='#354F44',
+            bg_color='#1B3A2F',
             hover_color='#9E3D2E',
             text_color=SIDE_MUTED,
             font=(FONT, 11, 'bold'),
@@ -443,26 +570,8 @@ class DesktopApp:
 
         # 先固定底部设置入口，再放可伸缩公众号列表，避免窗口压矮时遮盖“设置”。
         self.label(side, '本地保存 · 随时阅读', size=11, color=SIDE_MUTED).pack(side='bottom', pady=(8, 16))
-        settings_row = ctk.CTkFrame(side, fg_color='transparent', corner_radius=8, height=40)
-        settings_row.pack(side='bottom', fill='x', padx=14)
-        settings_row.pack_propagate(False)
-        self.nav_rows['settings'] = settings_row
-        self.nav_buttons['settings'] = ctk.CTkButton(
-            settings_row,
-            text='  设置',
-            image=self.icons.get('settings', SIDE_TEXT, 16),
-            compound='left',
-            anchor='w',
-            height=38,
-            fg_color='transparent',
-            hover_color=SIDE_HOVER,
-            text_color=SIDE_TEXT,
-            corner_radius=8,
-            font=(FONT, 14),
-            command=lambda: self.show_view('settings'),
-        )
-        self.nav_buttons['settings'].pack(fill='both', expand=True)
-        ctk.CTkFrame(side, height=1, fg_color=SIDE_LINE).pack(side='bottom', fill='x', padx=20, pady=(10, 10))
+        self._build_nav_item(side, 'settings', '设置', 'settings', bottom=True)
+        ctk.CTkFrame(side, height=1, fg_color=SIDE_LINE, bg_color=SIDE, corner_radius=0).pack(side='bottom', fill='x', padx=20, pady=(10, 10))
 
         self.account_box = ctk.CTkScrollableFrame(
             side,
@@ -470,6 +579,7 @@ class DesktopApp:
             fg_color=SIDE,
             bg_color=SIDE,
             corner_radius=0,
+            scrollbar_fg_color=SIDE,
             scrollbar_button_color='#244839',
             scrollbar_button_hover_color=SIDE_ACTIVE,
         )
@@ -477,35 +587,77 @@ class DesktopApp:
         self.account_box._parent_frame.bind('<Leave>', self._on_account_box_leave, add='+')
 
         # ====== 右侧暖米白工作区 ======
-        self.main = ctk.CTkFrame(self.root, corner_radius=0, fg_color=BG)
+        self.main = ctk.CTkFrame(self.root, corner_radius=0, fg_color=BG, bg_color=BG)
         self.main.grid(row=0, column=1, sticky='nsew')
         self.main.grid_propagate(False)
 
-        top = ctk.CTkFrame(self.main, height=58, corner_radius=0, fg_color=BG)
+        top = ctk.CTkFrame(self.main, height=58, corner_radius=0, fg_color=BG, bg_color=BG)
         top.pack(fill='x')
         top.pack_propagate(False)
-        self.breadcrumb = self.label(top, '文章库', size=13, color=MUTED)
+        self.breadcrumb = tk.Label(
+            top,
+            text='文章库',
+            font=self._tk_font(13),
+            fg=MUTED,
+            bg=BG,
+            anchor='w',
+            bd=0,
+            highlightthickness=0,
+            padx=0,
+            pady=0,
+        )
         self.breadcrumb.pack(side='left', padx=28, pady=16)
 
         self.connect_btn = self.button(top, '连接微信', self.toggle_connection, width=96, height=32)
         self.connect_btn.pack(side='right', padx=(10, 28), pady=13)
 
         # 圆润胶囊连接状态徽标
-        self.connection_pill = ctk.CTkFrame(top, fg_color='#EAECE6', corner_radius=15, height=30)
+        self.connection_pill = ctk.CTkFrame(top, fg_color='#EAECE6', bg_color=BG, corner_radius=15, height=30)
         self.connection_pill.pack(side='right', pady=14)
-        self.connection_dot = ctk.CTkFrame(self.connection_pill, width=8, height=8, corner_radius=4, fg_color=MUTED)
+        self.connection_dot = ctk.CTkFrame(self.connection_pill, width=8, height=8, corner_radius=4, fg_color=MUTED, bg_color='#EAECE6')
         self.connection_dot.pack(side='left', padx=(12, 7), pady=11)
-        self.connection_badge = self.label(self.connection_pill, '准备中', size=12, color=MUTED)
+        self.connection_badge = tk.Label(
+            self.connection_pill,
+            text='准备中',
+            font=self._tk_font(12),
+            fg=MUTED,
+            bg='#EAECE6',
+            bd=0,
+            highlightthickness=0,
+            padx=0,
+            pady=0,
+        )
         self.connection_badge.pack(side='left', padx=(0, 12), pady=4)
 
-        ctk.CTkFrame(self.main, height=1, fg_color=LINE).pack(fill='x')
+        ctk.CTkFrame(self.main, height=1, fg_color=LINE, bg_color=BG, corner_radius=0).pack(fill='x')
 
         # 先固定页脚路径栏，再放主内容区，保证缩放时页脚不被裁切。
-        footer = ctk.CTkFrame(self.main, fg_color='transparent', height=28)
+        footer = self._box(self.main, height=28)
         footer.pack(side='bottom', fill='x', padx=28, pady=(0, 8))
-        self.footer_path = self.label(footer, '保存位置：' + str(self.output_dir), size=11, color=MUTED)
+        self.footer_path = tk.Label(
+            footer,
+            text='保存位置：' + str(self.output_dir),
+            font=self._tk_font(11),
+            fg=MUTED,
+            bg=BG,
+            anchor='w',
+            bd=0,
+            highlightthickness=0,
+            padx=0,
+            pady=0,
+        )
         self.footer_path.pack(side='left')
-        self.label(footer, f'v{APP_VERSION} · 纸感本机文章库', size=11, color=MUTED).pack(side='right')
+        tk.Label(
+            footer,
+            text=f'v{APP_VERSION} · 纸感本机文章库',
+            font=self._tk_font(11),
+            fg=MUTED,
+            bg=BG,
+            bd=0,
+            highlightthickness=0,
+            padx=0,
+            pady=0,
+        ).pack(side='right')
 
         # 使用固定 grid(0, 0) + tkraise() 切换页面，避免 pack_forget/pack 引起整页卸载闪屏
         self.content = ctk.CTkFrame(self.main, fg_color=BG, corner_radius=0)
@@ -523,31 +675,58 @@ class DesktopApp:
         self._build_settings(self.pages['settings'])
 
     def _build_library(self, parent: ctk.CTkFrame) -> None:
-        heading = ctk.CTkFrame(parent, fg_color='transparent')
+        heading = self._box(parent)
         heading.pack(fill='x')
-        self.library_title = self.label(heading, '公众号文章库', size=26, bold=True)
+        self.library_title = tk.Label(
+            heading,
+            text='公众号文章库',
+            font=self._tk_font(26, bold=True),
+            fg=INK,
+            bg=BG,
+            anchor='w',
+            bd=0,
+            highlightthickness=0,
+            padx=0,
+            pady=0,
+        )
         self.library_title.pack(side='left')
         self.button(heading, '打开保存目录', self.open_directory, width=136, height=34, icon_name='folder').pack(side='right')
 
-        self.library_subtitle = self.label(
+        self.library_subtitle = tk.Label(
             parent,
-            '连接微信，打开一篇文章，即可开始整理这个公众号的历史内容。',
-            color=MUTED,
-            size=12,
+            text='连接微信，打开一篇文章，即可开始整理这个公众号的历史内容。',
+            font=self._tk_font(12),
+            fg=MUTED,
+            bg=BG,
+            anchor='w',
+            bd=0,
+            highlightthickness=0,
+            padx=0,
+            pady=0,
         )
         self.library_subtitle.pack(anchor='w', pady=(4, 14))
 
         # 状态筛选 Tab（带数字小徽标 + 底部 2px 绿色激活条；width=10 避免 CTkFrame 默认 200px 撑宽）
-        stats_bar = ctk.CTkFrame(parent, fg_color='transparent', height=36)
+        stats_bar = self._box(parent, height=36)
         stats_bar.pack(fill='x')
         self.stat_tabs: dict[str, dict[str, Any]] = {}
         for key, title in [('all', '全部文章'), ('done', '已下载'), ('pending', '待下载'), ('failed', '失败')]:
-            tab = ctk.CTkFrame(stats_bar, fg_color='transparent', width=10, cursor='pointinghand' if IS_MAC else 'hand2')
+            tab = self._box(stats_bar, width=10, cursor='pointinghand' if IS_MAC else 'hand2')
             tab.pack(side='left', padx=(0, 16))
 
-            inner = ctk.CTkFrame(tab, fg_color='transparent', width=10)
+            inner = self._box(tab, width=10)
             inner.pack(padx=2, pady=(2, 7))
-            text_lbl = self.label(inner, title, size=13, color=GREEN if key == 'all' else MUTED, bold=(key == 'all'))
+            text_lbl = tk.Label(
+                inner,
+                text=title,
+                font=self._tk_font(13, bold=(key == 'all')),
+                fg=GREEN if key == 'all' else MUTED,
+                bg=BG,
+                bd=0,
+                highlightthickness=0,
+                padx=0,
+                pady=0,
+            )
             text_lbl.pack(side='left')
             count_lbl = ctk.CTkLabel(
                 inner,
@@ -555,30 +734,44 @@ class DesktopApp:
                 font=(FONT, 11, 'bold' if key == 'all' else 'normal'),
                 text_color=GREEN if key == 'all' else MUTED,
                 fg_color=GREEN_SOFT if key == 'all' else SURFACE_SUBTLE,
+                bg_color=BG,
                 corner_radius=9,
                 height=20,
                 padx=7,
             )
             count_lbl.pack(side='left', padx=(6, 0))
-            indicator = ctk.CTkFrame(tab, width=10, height=2, corner_radius=1, fg_color=GREEN if key == 'all' else 'transparent')
+            indicator = ctk.CTkFrame(tab, width=10, height=2, corner_radius=1, fg_color=GREEN if key == 'all' else BG, bg_color=BG)
             indicator.pack(fill='x')
 
             for widget in (tab, inner, text_lbl, count_lbl):
                 widget.bind('<Button-1>', lambda _, k=key: self.filter_status(k))
             self.stat_tabs[key] = {'text': text_lbl, 'count': count_lbl, 'indicator': indicator}
 
-        ctk.CTkFrame(parent, height=1, fg_color=LINE).pack(fill='x', pady=(0, 12))
+        ctk.CTkFrame(parent, height=1, fg_color=LINE, bg_color=BG, corner_radius=0).pack(fill='x', pady=(0, 12))
 
         # 温和提示条
-        hint = ctk.CTkFrame(parent, fg_color=PALE, corner_radius=9)
+        hint = ctk.CTkFrame(parent, fg_color=PALE, bg_color=BG, corner_radius=9)
         hint.pack(fill='x', pady=(0, 12))
-        ctk.CTkLabel(hint, text='', image=self.icons.get('info', BANNER_TEXT, 15)).pack(side='left', padx=(14, 6), pady=8)
-        self.hint = self.label(
+        ctk.CTkLabel(
             hint,
-            f'先连接微信，再打开目标公众号文章；未出现时可按 {REFRESH_KEY} 刷新。',
-            size=12,
-            color=BANNER_TEXT,
+            text='',
+            image=self.icons.get('info', BANNER_TEXT, 15),
+            width=16,
+            height=16,
+            fg_color=PALE,
+            bg_color=PALE,
+        ).pack(side='left', padx=(14, 6), pady=8)
+        self.hint = tk.Label(
+            hint,
+            text=f'先连接微信，再打开目标公众号文章；未出现时可按 {REFRESH_KEY} 刷新。',
+            font=self._tk_font(12),
+            fg=BANNER_TEXT,
+            bg=PALE,
             anchor='w',
+            bd=0,
+            highlightthickness=0,
+            padx=0,
+            pady=0,
         )
         self.hint.pack(side='left', fill='x', expand=True, pady=8)
         ctk.CTkButton(
@@ -588,28 +781,38 @@ class DesktopApp:
             width=82,
             height=26,
             corner_radius=6,
-            fg_color='transparent',
+            fg_color=PALE,
+            bg_color=PALE,
             hover_color='#DCEAD9',
             text_color=GREEN,
             font=(FONT, 12, 'bold'),
         ).pack(side='right', padx=(8, 10), pady=5)
 
         # 搜索与读取工具栏
-        toolbar = ctk.CTkFrame(parent, fg_color='transparent')
+        toolbar = self._box(parent)
         toolbar.pack(fill='x', pady=(0, 10))
         self.search = tk.StringVar()
         self.search.trace_add('write', lambda *_: self._search_changed())
 
         # 内嵌放大镜图标的精修搜索框
-        search_box = ctk.CTkFrame(toolbar, fg_color=WHITE, corner_radius=8, border_width=1, border_color=LINE, height=36)
+        search_box = ctk.CTkFrame(toolbar, fg_color=WHITE, bg_color=BG, corner_radius=8, border_width=1, border_color=LINE, height=36)
         search_box.pack(side='left', fill='x', expand=True, padx=(0, 12))
         search_box.pack_propagate(False)
-        ctk.CTkLabel(search_box, text='', image=self.icons.get('search', MUTED, 15)).pack(side='left', padx=(11, 4))
+        ctk.CTkLabel(
+            search_box,
+            text='',
+            image=self.icons.get('search', MUTED, 15),
+            width=16,
+            height=16,
+            fg_color=WHITE,
+            bg_color=WHITE,
+        ).pack(side='left', padx=(11, 4))
         self.search_entry = ctk.CTkEntry(
             search_box,
             placeholder_text='搜索标题或关键词',
             height=30,
             fg_color=WHITE,
+            bg_color=WHITE,
             border_width=0,
             text_color=INK,
             placeholder_text_color='#99A39C',
@@ -625,7 +828,8 @@ class DesktopApp:
             width=24,
             height=24,
             corner_radius=12,
-            fg_color='transparent',
+            fg_color=WHITE,
+            bg_color=WHITE,
             hover_color=SURFACE_HOVER,
             command=self._clear_search,
         )
@@ -637,6 +841,7 @@ class DesktopApp:
             height=36,
             corner_radius=8,
             fg_color=WHITE,
+            bg_color=BG,
             text_color=INK,
             button_color=WHITE,
             button_hover_color=SURFACE_HOVER,
@@ -664,12 +869,13 @@ class DesktopApp:
         )
         self.download_btn.pack(side='left')
 
-        self.dates = ctk.CTkFrame(parent, fg_color='transparent')
+        self.dates = self._box(parent)
         self.after_date = ctk.CTkEntry(
             self.dates,
             width=142,
             height=32,
             fg_color=WHITE,
+            bg_color=BG,
             border_color=LINE,
             placeholder_text='开始日期 YYYY-MM-DD',
             font=(FONT, 12),
@@ -681,19 +887,31 @@ class DesktopApp:
             width=142,
             height=32,
             fg_color=WHITE,
+            bg_color=BG,
             border_color=LINE,
             placeholder_text='结束日期 YYYY-MM-DD',
             font=(FONT, 12),
         )
         self.before_date.pack(side='left')
 
-        self.scan_label = self.label(parent, '', color=MUTED, size=11)
+        self.scan_label = tk.Label(
+            parent,
+            text='',
+            font=self._tk_font(11),
+            fg=MUTED,
+            bg=BG,
+            anchor='w',
+            bd=0,
+            highlightthickness=0,
+            padx=0,
+            pady=0,
+        )
         self.scan_label.pack(anchor='w', pady=(0, 4))
 
         # ====== 底部单行导出配置栏（纯粹保留保存格式胶囊与附加项，与链接下载页风格统一） ======
-        actions = ctk.CTkFrame(parent, fg_color=WHITE, corner_radius=11, border_width=1, border_color=LINE)
+        actions = ctk.CTkFrame(parent, fg_color=WHITE, bg_color=BG, corner_radius=11, border_width=1, border_color=LINE)
         actions.pack(side='bottom', fill='x', pady=(10, 0))
-        actions_row = ctk.CTkFrame(actions, fg_color='transparent')
+        actions_row = self._box(actions)
         actions_row.pack(fill='x', padx=14, pady=9)
 
         self.label(actions_row, '保存格式', size=12, color=MUTED).pack(side='left', padx=(2, 10))
@@ -712,6 +930,7 @@ class DesktopApp:
             width=10,
             corner_radius=14,
             fg_color=SURFACE_SUBTLE,
+            bg_color=WHITE,
             hover_color=SURFACE_HOVER,
             text_color=INK,
             border_width=1,
@@ -723,14 +942,14 @@ class DesktopApp:
         self.extras_trigger_buttons.append(extras_btn)
 
         # ====== 文章列表卡片 ======
-        self.table = ctk.CTkFrame(parent, fg_color=WHITE, corner_radius=11, border_width=1, border_color=LINE)
+        self.table = ctk.CTkFrame(parent, fg_color=WHITE, bg_color=BG, corner_radius=11, border_width=1, border_color=LINE)
         self.table.pack(fill='both', expand=True)
         self.table.bind('<Configure>', self._on_table_resize)
 
         # 外层全宽浅灰底 + 内层右侧预留滚动条宽度补偿，保证表头与列表数据列像素级对齐
-        header_wrap = ctk.CTkFrame(self.table, fg_color=SURFACE_SUBTLE, corner_radius=0, height=40)
+        header_wrap = ctk.CTkFrame(self.table, fg_color=SURFACE_SUBTLE, bg_color=WHITE, corner_radius=0, height=40)
         header_wrap.pack(fill='x', padx=1, pady=(1, 0))
-        header = ctk.CTkFrame(header_wrap, fg_color=SURFACE_SUBTLE, corner_radius=0, height=40)
+        header = ctk.CTkFrame(header_wrap, fg_color=SURFACE_SUBTLE, bg_color=SURFACE_SUBTLE, corner_radius=0, height=40)
         header.pack(fill='x', padx=(0, 16))
         self._columns(header)
         self.select_all_var = tk.BooleanVar()
@@ -743,34 +962,60 @@ class DesktopApp:
             checkbox_height=17,
             corner_radius=4,
             fg_color=GREEN,
+            bg_color=SURFACE_SUBTLE,
             hover_color=GREEN_HOVER,
             border_color='#AEB7AE',
             command=self.select_page,
         ).grid(row=0, column=0, padx=(14, 6), pady=11)
         for col, title in [(1, '文章标题'), (2, '发布时间'), (3, '状态'), (4, '操作')]:
-            self.label(header, title, size=12, color=MUTED, anchor='w').grid(row=0, column=col, sticky='w', padx=6)
-        ctk.CTkFrame(self.table, height=1, fg_color=LINE).pack(fill='x', padx=1)
+            tk.Label(
+                header,
+                text=title,
+                font=self._tk_font(12),
+                fg=MUTED,
+                bg=SURFACE_SUBTLE,
+                anchor='w',
+                bd=0,
+                highlightthickness=0,
+                padx=0,
+                pady=0,
+            ).grid(row=0, column=col, sticky='w', padx=6)
+        ctk.CTkFrame(self.table, height=1, fg_color=LINE, bg_color=WHITE, corner_radius=0).pack(fill='x', padx=1)
 
         # 分页栏先钉在表格底部，再放滚动行区，防止压矮时遮挡翻页按钮。
-        pager_wrap = ctk.CTkFrame(self.table, fg_color=WHITE, height=42)
+        pager_wrap = ctk.CTkFrame(self.table, fg_color=WHITE, bg_color=WHITE, corner_radius=0, height=42)
         pager_wrap.pack(side='bottom', fill='x', padx=1, pady=(0, 1))
-        ctk.CTkFrame(pager_wrap, height=1, fg_color=LINE_SUBTLE).pack(fill='x')
-        pager = ctk.CTkFrame(pager_wrap, fg_color=WHITE)
+        ctk.CTkFrame(pager_wrap, height=1, fg_color=LINE_SUBTLE, bg_color=WHITE, corner_radius=0).pack(fill='x')
+        pager = self._box(pager_wrap)
         pager.pack(fill='x', padx=14, pady=6)
-        self.total_label = self.label(pager, '共 0 篇', size=11, color=MUTED)
+        self.total_label = tk.Label(
+            pager,
+            text='共 0 篇',
+            font=self._tk_font(11),
+            fg=MUTED,
+            bg=WHITE,
+            anchor='w',
+            bd=0,
+            highlightthickness=0,
+            padx=0,
+            pady=0,
+        )
         self.total_label.pack(side='left')
-        self.pager_buttons_frame = ctk.CTkFrame(pager, fg_color='transparent')
+        self.pager_buttons_frame = self._box(pager)
         self.pager_buttons_frame.pack(side='right')
 
         self.rows = ctk.CTkScrollableFrame(
             self.table,
             height=60,
             fg_color=WHITE,
+            bg_color=WHITE,
             corner_radius=0,
+            scrollbar_fg_color=WHITE,
             scrollbar_button_color='#D1D7CF',
             scrollbar_button_hover_color='#B2BBB0',
         )
         self.rows.pack(fill='both', expand=True, padx=1)
+        self.rows._parent_frame.bind('<Leave>', self._on_article_rows_leave, add='+')
 
         self._refresh_format_chips()
         self._refresh_extras_trigger_labels()
@@ -793,6 +1038,8 @@ class DesktopApp:
             height=28,
             width=10,
             corner_radius=14,
+            fg_color=WHITE,
+            bg_color=WHITE,
             border_width=1,
             font=(FONT, 12),
         )
@@ -865,6 +1112,7 @@ class DesktopApp:
         pop = ctk.CTkFrame(
             self.main,
             fg_color=WHITE,
+            bg_color=BG,
             corner_radius=12,
             border_width=1,
             border_color='#CFD7CC',
@@ -872,7 +1120,7 @@ class DesktopApp:
         )
         self.extras_popover = pop
 
-        header = ctk.CTkFrame(pop, fg_color='transparent')
+        header = self._box(pop)
         header.pack(fill='x', padx=16, pady=(14, 8))
         self.label(header, '附加导出内容', size=13, bold=True).pack(side='left')
         ctk.CTkButton(
@@ -882,7 +1130,8 @@ class DesktopApp:
             width=22,
             height=22,
             corner_radius=6,
-            fg_color='transparent',
+            fg_color=WHITE,
+            bg_color=WHITE,
             hover_color=SURFACE_HOVER,
             command=self._close_extras_popover,
         ).pack(side='right')
@@ -902,6 +1151,7 @@ class DesktopApp:
             checkbox_height=16,
             corner_radius=4,
             fg_color=GREEN,
+            bg_color=WHITE,
             hover_color=GREEN_HOVER,
             border_color='#AEB7AE',
             command=on_extra_change,
@@ -917,12 +1167,13 @@ class DesktopApp:
             checkbox_height=16,
             corner_radius=4,
             fg_color=GREEN,
+            bg_color=WHITE,
             hover_color=GREEN_HOVER,
             border_color='#AEB7AE',
             command=on_extra_change,
         ).pack(anchor='w', padx=16, pady=(2, 6))
 
-        fmt_row = ctk.CTkFrame(pop, fg_color='transparent')
+        fmt_row = self._box(pop)
         fmt_row.pack(fill='x', padx=16, pady=(2, 14))
         self.label(fmt_row, '留言格式', size=12, color=MUTED).pack(side='left', padx=(24, 10))
         comment_menu = ctk.CTkOptionMenu(
@@ -933,6 +1184,7 @@ class DesktopApp:
             height=28,
             corner_radius=7,
             fg_color=SURFACE_SUBTLE,
+            bg_color=WHITE,
             text_color=INK,
             button_color=SURFACE_SUBTLE,
             button_hover_color=SURFACE_HOVER,
@@ -969,14 +1221,14 @@ class DesktopApp:
 
     def _build_links(self, parent: ctk.CTkFrame) -> None:
         # 顶部标题与右侧主操作区（与文章库 / 下载中心保持一致的头部层级）
-        header = ctk.CTkFrame(parent, fg_color='transparent')
+        header = self._box(parent)
         header.pack(fill='x')
-        left = ctk.CTkFrame(header, fg_color='transparent')
+        left = self._box(header)
         left.pack(side='left')
         self.label(left, '链接下载', size=26, bold=True).pack(anchor='w')
         self.label(left, '粘贴单条或多条文章链接，直接保存正文、配图、PDF 与留言。', size=12, color=MUTED).pack(anchor='w', pady=(4, 0))
 
-        top_actions = ctk.CTkFrame(header, fg_color='transparent')
+        top_actions = self._box(header)
         top_actions.pack(side='right', pady=(4, 0))
         self.link_images_btn = self.button(
             top_actions,
@@ -1001,21 +1253,34 @@ class DesktopApp:
         self.link_download_btn.pack(side='left')
 
         # 轻量使用提示条（与文章库提示条统一）
-        tip = ctk.CTkFrame(parent, fg_color=PALE, corner_radius=9)
+        tip = ctk.CTkFrame(parent, fg_color=PALE, bg_color=BG, corner_radius=9)
         tip.pack(fill='x', pady=(14, 12))
-        ctk.CTkLabel(tip, text='', image=self.icons.get('info', BANNER_TEXT, 15)).pack(side='left', padx=(14, 6), pady=8)
-        self.label(
+        ctk.CTkLabel(
             tip,
-            '每行粘贴一条链接，或直接粘贴带链接的微信聊天文字，系统将自动提取并去重。',
-            size=12,
-            color=BANNER_TEXT,
+            text='',
+            image=self.icons.get('info', BANNER_TEXT, 15),
+            width=16,
+            height=16,
+            fg_color=PALE,
+            bg_color=PALE,
+        ).pack(side='left', padx=(14, 6), pady=8)
+        tk.Label(
+            tip,
+            text='每行粘贴一条链接，或直接粘贴带链接的微信聊天文字，系统将自动提取并去重。',
+            font=self._tk_font(12),
+            fg=BANNER_TEXT,
+            bg=PALE,
             anchor='w',
+            bd=0,
+            highlightthickness=0,
+            padx=0,
+            pady=0,
         ).pack(side='left', fill='x', expand=True, pady=8)
 
         # 独立底部单行“保存格式”卡片（与文章库底部像素级一致，切页零跳动）
-        format_card = ctk.CTkFrame(parent, fg_color=WHITE, corner_radius=11, border_width=1, border_color=LINE)
+        format_card = ctk.CTkFrame(parent, fg_color=WHITE, bg_color=BG, corner_radius=11, border_width=1, border_color=LINE)
         format_card.pack(side='bottom', fill='x', pady=(10, 0))
-        format_bar = ctk.CTkFrame(format_card, fg_color='transparent')
+        format_bar = self._box(format_card)
         format_bar.pack(fill='x', padx=14, pady=9)
         self.label(format_bar, '保存格式', size=12, color=MUTED).pack(side='left', padx=(2, 10))
         for fmt in FORMATS:
@@ -1032,6 +1297,7 @@ class DesktopApp:
             width=10,
             corner_radius=14,
             fg_color=SURFACE_SUBTLE,
+            bg_color=WHITE,
             hover_color=SURFACE_HOVER,
             text_color=INK,
             border_width=1,
@@ -1043,14 +1309,22 @@ class DesktopApp:
         self.extras_trigger_buttons.append(link_extras_btn)
 
         # 主输入卡片：浅灰精致顶栏 + 纯净无内框白底编辑区
-        card = ctk.CTkFrame(parent, fg_color=WHITE, corner_radius=11, border_width=1, border_color=LINE)
+        card = ctk.CTkFrame(parent, fg_color=WHITE, bg_color=BG, corner_radius=11, border_width=1, border_color=LINE)
         card.pack(fill='both', expand=True)
 
-        card_bar = ctk.CTkFrame(card, fg_color=SURFACE_SUBTLE, corner_radius=0, height=42)
+        card_bar = ctk.CTkFrame(card, fg_color=SURFACE_SUBTLE, bg_color=WHITE, corner_radius=0, height=42)
         card_bar.pack(fill='x', padx=1, pady=(1, 0))
         card_bar.pack_propagate(False)
 
-        ctk.CTkLabel(card_bar, text='', image=self.icons.get('link', MUTED, 14)).pack(side='left', padx=(16, 6))
+        ctk.CTkLabel(
+            card_bar,
+            text='',
+            image=self.icons.get('link', MUTED, 14),
+            width=16,
+            height=16,
+            fg_color=SURFACE_SUBTLE,
+            bg_color=SURFACE_SUBTLE,
+        ).pack(side='left', padx=(16, 6))
         self.label(card_bar, '文章链接', size=13, bold=True).pack(side='left')
         self.link_count_badge = ctk.CTkLabel(
             card_bar,
@@ -1058,6 +1332,7 @@ class DesktopApp:
             font=(FONT, 11),
             text_color=MUTED,
             fg_color=WHITE,
+            bg_color=SURFACE_SUBTLE,
             corner_radius=9,
             height=22,
             padx=9,
@@ -1074,7 +1349,8 @@ class DesktopApp:
             width=58,
             height=26,
             corner_radius=7,
-            fg_color='transparent',
+            fg_color=SURFACE_SUBTLE,
+            bg_color=SURFACE_SUBTLE,
             hover_color=SURFACE_HOVER,
             text_color=MUTED,
             font=(FONT, 12),
@@ -1088,17 +1364,19 @@ class DesktopApp:
             width=96,
             height=26,
             corner_radius=7,
-            fg_color='transparent',
+            fg_color=SURFACE_SUBTLE,
+            bg_color=SURFACE_SUBTLE,
             hover_color=GREEN_SOFT,
             text_color=GREEN,
             font=(FONT, 12, 'bold'),
         ).pack(side='right', padx=(4, 12))
 
-        ctk.CTkFrame(card, height=1, fg_color=LINE).pack(fill='x', padx=1)
+        ctk.CTkFrame(card, height=1, fg_color=LINE, bg_color=WHITE, corner_radius=0).pack(fill='x', padx=1)
 
         self.link_text = ctk.CTkTextbox(
             card,
             fg_color=WHITE,
+            bg_color=WHITE,
             text_color=INK,
             border_width=0,
             corner_radius=0,
@@ -1129,9 +1407,9 @@ class DesktopApp:
             )
         )
         count = len(urls)
-        if has_text and not self.link_clear_btn.winfo_ismapped():
+        if has_text and self.link_clear_btn.winfo_manager() != 'pack':
             self.link_clear_btn.pack(side='right', padx=(0, 4))
-        elif not has_text and self.link_clear_btn.winfo_ismapped():
+        elif not has_text and self.link_clear_btn.winfo_manager() == 'pack':
             self.link_clear_btn.pack_forget()
 
         if count > 0:
@@ -1164,15 +1442,26 @@ class DesktopApp:
             self.link_images_btn.configure(state='disabled', text_color=MUTED)
 
     def _build_downloads(self, parent: ctk.CTkFrame) -> None:
-        header = ctk.CTkFrame(parent, fg_color='transparent')
+        header = self._box(parent)
         header.pack(fill='x')
-        left = ctk.CTkFrame(header, fg_color='transparent')
+        left = self._box(header)
         left.pack(side='left')
         self.label(left, '下载中心', size=26, bold=True).pack(anchor='w')
-        self.download_summary = self.label(left, '所有下载任务都保存在本机，失败项目可重新尝试。', size=12, color=MUTED)
+        self.download_summary = tk.Label(
+            left,
+            text='所有下载任务都保存在本机，失败项目可重新尝试。',
+            font=self._tk_font(12),
+            fg=MUTED,
+            bg=BG,
+            anchor='w',
+            bd=0,
+            highlightthickness=0,
+            padx=0,
+            pady=0,
+        )
         self.download_summary.pack(anchor='w', pady=(4, 0))
 
-        buttons = ctk.CTkFrame(header, fg_color='transparent')
+        buttons = self._box(header)
         buttons.pack(side='right', pady=(4, 0))
         self.pause_download_btn = self.button(buttons, '暂停队列', self.toggle_queue, width=106, height=34, icon_name='pause', icon_size=13)
         self.pause_download_btn.pack(side='left', padx=(0, 8))
@@ -1180,30 +1469,63 @@ class DesktopApp:
         self.button(buttons, '打开保存目录', self.open_directory, width=134, height=34, icon_name='folder', icon_size=14).pack(side='left')
 
         # 汇总进度条卡片
-        self.progress_card = ctk.CTkFrame(parent, fg_color=WHITE, corner_radius=11, border_width=1, border_color=LINE)
+        self.progress_card = ctk.CTkFrame(parent, fg_color=WHITE, bg_color=BG, corner_radius=11, border_width=1, border_color=LINE)
         self.progress_card.pack(fill='x', pady=(14, 12))
-        prog_top = ctk.CTkFrame(self.progress_card, fg_color='transparent')
+        prog_top = self._box(self.progress_card)
         prog_top.pack(fill='x', padx=16, pady=(11, 6))
-        self.progress_title = self.label(prog_top, '暂无进行中的下载任务', size=12, bold=True)
+        self.progress_title = tk.Label(
+            prog_top,
+            text='暂无进行中的下载任务',
+            font=self._tk_font(12, bold=True),
+            fg=INK,
+            bg=WHITE,
+            anchor='w',
+            bd=0,
+            highlightthickness=0,
+            padx=0,
+            pady=0,
+        )
         self.progress_title.pack(side='left')
-        self.progress_pct_label = self.label(prog_top, '0 / 0', size=12, color=GREEN, bold=True)
+        self.progress_pct_label = tk.Label(
+            prog_top,
+            text='0 / 0',
+            font=self._tk_font(12, bold=True),
+            fg=GREEN,
+            bg=WHITE,
+            bd=0,
+            highlightthickness=0,
+            padx=0,
+            pady=0,
+        )
         self.progress_pct_label.pack(side='right')
         self.progress_bar = ctk.CTkProgressBar(
             self.progress_card,
             height=6,
             corner_radius=3,
             fg_color=SURFACE_SUBTLE,
+            bg_color=WHITE,
             progress_color=GREEN,
         )
         self.progress_bar.pack(fill='x', padx=16, pady=(0, 12))
         self.progress_bar.set(0)
 
         # 可折叠底部最近动态条（默认单行收起，释放主列表空间）
-        self.log_drawer = ctk.CTkFrame(parent, fg_color=SURFACE_SUBTLE, corner_radius=10, border_width=1, border_color=LINE)
+        self.log_drawer = ctk.CTkFrame(parent, fg_color=SURFACE_SUBTLE, bg_color=BG, corner_radius=10, border_width=1, border_color=LINE)
         self.log_drawer.pack(side='bottom', fill='x', pady=(10, 0))
-        log_bar = ctk.CTkFrame(self.log_drawer, fg_color='transparent')
+        log_bar = self._box(self.log_drawer)
         log_bar.pack(fill='x', padx=14, pady=7)
-        self.latest_log_label = self.label(log_bar, '最新动态：准备就绪', size=11, color=MUTED, anchor='w')
+        self.latest_log_label = tk.Label(
+            log_bar,
+            text='最新动态：准备就绪',
+            font=self._tk_font(11),
+            fg=MUTED,
+            bg=SURFACE_SUBTLE,
+            anchor='w',
+            bd=0,
+            highlightthickness=0,
+            padx=0,
+            pady=0,
+        )
         self.latest_log_label.pack(side='left', fill='x', expand=True)
         self.log_toggle_btn = ctk.CTkButton(
             log_bar,
@@ -1212,7 +1534,8 @@ class DesktopApp:
             width=78,
             height=22,
             corner_radius=6,
-            fg_color='transparent',
+            fg_color=SURFACE_SUBTLE,
+            bg_color=SURFACE_SUBTLE,
             hover_color=SURFACE_HOVER,
             text_color=GREEN,
             font=(FONT, 11, 'bold'),
@@ -1222,6 +1545,7 @@ class DesktopApp:
             self.log_drawer,
             height=92,
             fg_color='#F1F3EE',
+            bg_color=SURFACE_SUBTLE,
             text_color='#4C5C4B',
             font=(MONO_FONT, 11),
             corner_radius=8,
@@ -1232,9 +1556,11 @@ class DesktopApp:
             parent,
             height=60,
             fg_color=WHITE,
+            bg_color=BG,
             corner_radius=11,
             border_width=1,
             border_color=LINE,
+            scrollbar_fg_color=WHITE,
             scrollbar_button_color='#D1D7CF',
             scrollbar_button_hover_color='#B2BBB0',
         )
@@ -1254,34 +1580,37 @@ class DesktopApp:
 
         scroll = ctk.CTkScrollableFrame(
             parent,
-            fg_color='transparent',
+            fg_color=BG,
+            bg_color=BG,
+            corner_radius=0,
+            scrollbar_fg_color=BG,
             scrollbar_button_color='#D1D7CF',
             scrollbar_button_hover_color='#B2BBB0',
         )
         scroll.pack(fill='both', expand=True)
 
-        card = ctk.CTkFrame(scroll, fg_color=WHITE, corner_radius=11, border_width=1, border_color=LINE)
+        card = ctk.CTkFrame(scroll, fg_color=WHITE, bg_color=BG, corner_radius=11, border_width=1, border_color=LINE)
         card.pack(fill='x', padx=(0, 4))
 
         # 保存位置区
-        dir_row = ctk.CTkFrame(card, fg_color='transparent')
+        dir_row = self._box(card)
         dir_row.pack(fill='x', padx=24, pady=18)
-        dir_info = ctk.CTkFrame(dir_row, fg_color='transparent')
+        dir_info = self._box(dir_row)
         dir_info.pack(side='left', fill='x', expand=True)
         self.label(dir_info, '保存位置', size=15, bold=True).pack(anchor='w')
         self.settings_path = self.label(dir_info, str(self.output_dir), size=12, color=MUTED, anchor='w', wraplength=440)
         self.settings_path.pack(anchor='w', pady=(5, 0))
         self.button(dir_row, '更换目录', self.choose_directory, width=116, height=34, icon_name='folder', icon_size=14).pack(side='right')
 
-        ctk.CTkFrame(card, height=1, fg_color=LINE_SUBTLE).pack(fill='x', padx=24)
+        ctk.CTkFrame(card, height=1, fg_color=LINE_SUBTLE, bg_color=WHITE, corner_radius=0).pack(fill='x', padx=24)
 
         # 微信连接区
-        conn_section = ctk.CTkFrame(card, fg_color='transparent')
+        conn_section = self._box(card)
         conn_section.pack(fill='x', padx=24, pady=18)
         self.label(conn_section, '微信连接与本机代理', size=15, bold=True).pack(anchor='w')
         self.settings_connection = self.label(conn_section, '正在检查连接…', size=12, color=MUTED, wraplength=540, justify='left')
         self.settings_connection.pack(anchor='w', pady=(6, 12))
-        btn_row = ctk.CTkFrame(conn_section, fg_color='transparent')
+        btn_row = self._box(conn_section)
         btn_row.pack(fill='x', pady=(0, 12))
         self.button(btn_row, '连接 / 断开微信', self.toggle_connection, width=136, height=34).pack(side='left', padx=(0, 10))
         self.button(btn_row, '恢复连接', lambda: self.run(lambda: self.engine.start(False)), width=106, height=34, icon_name='refresh', icon_size=13).pack(side='left')
@@ -1295,9 +1624,9 @@ class DesktopApp:
         ).pack(anchor='w')
 
         # 关于、版本更新与许可卡片
-        notice = ctk.CTkFrame(scroll, fg_color=WHITE, corner_radius=11, border_width=1, border_color=LINE)
+        notice = ctk.CTkFrame(scroll, fg_color=WHITE, bg_color=BG, corner_radius=11, border_width=1, border_color=LINE)
         notice.pack(fill='x', pady=(14, 6), padx=(0, 4))
-        notice_inner = ctk.CTkFrame(notice, fg_color='transparent')
+        notice_inner = self._box(notice)
         notice_inner.pack(fill='x', padx=24, pady=18)
         self.label(notice_inner, f'公众号下载助手 v{APP_VERSION}', size=14, bold=True).pack(anchor='w')
         self.label(
@@ -1318,7 +1647,7 @@ class DesktopApp:
         )
         self.settings_update_status.pack(anchor='w', pady=(0, 12))
         self.update_checking = False
-        notice_btns = ctk.CTkFrame(notice_inner, fg_color='transparent')
+        notice_btns = self._box(notice_inner)
         notice_btns.pack(fill='x')
         self.update_check_btn = self.button(
             notice_btns,
@@ -1378,11 +1707,14 @@ class DesktopApp:
 
     def _update_connection(self) -> None:
         connected = self.engine.connected
-        self.connection_pill.configure(fg_color=GREEN_SOFT if connected else '#EAECE6')
-        self.connection_dot.configure(fg_color=GREEN if connected else MUTED)
+        pill_bg = GREEN_SOFT if connected else '#EAECE6'
+        self.connection_pill.configure(fg_color=pill_bg)
+        self.connection_dot.configure(fg_color=GREEN if connected else MUTED, bg_color=pill_bg)
+        tk.Frame.configure(self.connection_dot, bg=pill_bg)
         self.connection_badge.configure(
             text='微信已连接' if connected else '未连接微信',
-            text_color=GREEN if connected else MUTED,
+            fg=GREEN if connected else MUTED,
+            bg=pill_bg,
         )
         self.connect_btn.configure(text='断开连接' if connected else '连接微信')
         self.settings_connection.configure(text=self.engine.state)
@@ -1454,9 +1786,9 @@ class DesktopApp:
         if active_cnt > 0:
             label_text = str(active_cnt) if active_cnt < 100 else '99+'
             self.downloads_badge.configure(text=label_text, width=max(22, 10 + len(label_text) * 7))
-            if not self.downloads_badge.winfo_ismapped():
-                self.downloads_badge.pack(side='right', padx=(0, 8))
-        else:
+            if self.downloads_badge.winfo_manager() != 'pack':
+                self.downloads_badge.pack(side='right', padx=(0, 10))
+        elif self.downloads_badge.winfo_manager() == 'pack':
             self.downloads_badge.pack_forget()
 
     def _update_account_batch_bar(self, accounts: Optional[list[dict[str, Any]]] = None) -> None:
@@ -1473,14 +1805,16 @@ class DesktopApp:
                 state='normal',
                 text='完成' if self.account_batch_mode else '管理',
                 text_color=SIDE_TEXT if self.account_batch_mode else SIDE_MUTED,
-                fg_color=SIDE_ACTIVE if self.account_batch_mode else 'transparent',
+                fg_color=SIDE_ACTIVE if self.account_batch_mode else SIDE,
+                hover_color=SIDE_ACTIVE if self.account_batch_mode else SIDE_HOVER,
             )
         else:
             self.account_manage_btn.configure(
                 state='disabled',
                 text='管理',
                 text_color='#5C7468',
-                fg_color='transparent',
+                fg_color=SIDE,
+                hover_color=SIDE_HOVER,
             )
 
         if self.account_batch_mode:
@@ -1521,11 +1855,14 @@ class DesktopApp:
         if avatar_lbl is not None and avatar_lbl.winfo_exists():
             avatar_lbl.configure(fg_color=bg, bg_color=bg)
             tk.Frame.configure(avatar_lbl, bg=bg)
-        for key in ('cb', 'del_btn'):
-            ctrl = widgets.get(key)
-            if ctrl is not None and ctrl.winfo_exists():
-                ctrl.configure(bg_color=bg)
-                tk.Frame.configure(ctrl, bg=bg)
+        cb = widgets.get('cb')
+        if cb is not None and cb.winfo_exists():
+            cb.configure(bg_color=bg)
+            tk.Frame.configure(cb, bg=bg)
+        del_btn = widgets.get('del_btn')
+        if del_btn is not None and del_btn.winfo_exists():
+            del_btn.configure(fg_color=bg, bg_color=bg)
+            tk.Frame.configure(del_btn, bg=bg)
         if bold is not None:
             name_lbl = widgets.get('name_lbl')
             if name_lbl is not None and name_lbl.winfo_exists():
@@ -1744,7 +2081,7 @@ class DesktopApp:
                     width=22,
                     height=22,
                     corner_radius=6,
-                    fg_color='transparent',
+                    fg_color=base_bg,
                     bg_color=base_bg,
                     hover_color=DANGER_HOVER,
                     command=lambda a=account: self.delete_account(a),
@@ -1945,12 +2282,8 @@ class DesktopApp:
         if view_changed:
             for name in self.pages:
                 active = name == key
-                self.nav_rows[name].configure(fg_color=SIDE_ACTIVE if active else 'transparent')
-                self.nav_buttons[name].configure(
-                    fg_color='transparent',
-                    hover_color=SIDE_ACTIVE if active else SIDE_HOVER,
-                    font=(FONT, 14, 'bold' if active else 'normal'),
-                )
+                bg = SIDE_ACTIVE if active else (SIDE_HOVER if name == self._hovered_nav_key else SIDE)
+                self._apply_nav_row_bg(name, bg, bold=active)
             self.pages[key].tkraise()
             self._active_view = key
         acc_name = next((a['name'] for a in self.store.accounts() if a['biz'] == self.selected_biz), '')
@@ -1976,9 +2309,9 @@ class DesktopApp:
 
     def _search_changed(self) -> None:
         has_text = bool(self.search.get().strip())
-        if has_text and not self.search_clear_btn.winfo_ismapped():
+        if has_text and self.search_clear_btn.winfo_manager() != 'pack':
             self.search_clear_btn.pack(side='right', padx=(2, 6))
-        elif not has_text and self.search_clear_btn.winfo_ismapped():
+        elif not has_text and self.search_clear_btn.winfo_manager() == 'pack':
             self.search_clear_btn.pack_forget()
         self.page = 1
         self.table_signature = None
@@ -2037,6 +2370,7 @@ class DesktopApp:
             height=28,
             corner_radius=7,
             fg_color=WHITE,
+            bg_color=WHITE,
             hover_color=SURFACE_HOVER,
             text_color=INK if self.page > 1 else '#BCC3BC',
             border_width=1,
@@ -2058,7 +2392,8 @@ class DesktopApp:
                     width=30,
                     height=28,
                     corner_radius=7,
-                    fg_color=GREEN if is_current else 'transparent',
+                    fg_color=GREEN if is_current else WHITE,
+                    bg_color=WHITE,
                     hover_color=GREEN_HOVER if is_current else SURFACE_HOVER,
                     text_color='white' if is_current else INK,
                     font=(FONT, 12, 'bold' if is_current else 'normal'),
@@ -2072,6 +2407,7 @@ class DesktopApp:
             height=28,
             corner_radius=7,
             fg_color=WHITE,
+            bg_color=WHITE,
             hover_color=SURFACE_HOVER,
             text_color=INK if self.page < pages else '#BCC3BC',
             border_width=1,
@@ -2079,6 +2415,43 @@ class DesktopApp:
             font=(FONT, 14),
             state='normal' if self.page < pages else 'disabled',
         ).pack(side='left', padx=(4, 0))
+
+    def _apply_article_row_bg(self, widgets: dict[str, Any], bg: str) -> None:
+        row = widgets['row']
+        if not row.winfo_exists():
+            return
+        row.configure(fg_color=bg)
+        for key in ('title_lbl', 'date_lbl'):
+            lbl = widgets.get(key)
+            if lbl is not None and lbl.winfo_exists():
+                lbl.configure(bg=bg)
+        for key in ('cb', 'status_lbl'):
+            ctrl = widgets.get(key)
+            if ctrl is not None and ctrl.winfo_exists():
+                ctrl.configure(bg_color=bg)
+                tk.Frame.configure(ctrl, bg=bg)
+        action_btn = widgets.get('action_btn')
+        if action_btn is not None and action_btn.winfo_exists():
+            action_btn.configure(fg_color=bg, bg_color=bg)
+            tk.Frame.configure(action_btn, bg=bg)
+
+    def _set_hovered_article(self, item_id: Optional[str]) -> None:
+        prev = self._hovered_article_id
+        if prev == item_id:
+            return
+        if prev is not None and prev in self._article_row_widgets:
+            prev_sel = prev in self.selected_ids
+            self._apply_article_row_bg(self._article_row_widgets[prev], SURFACE_SELECTED if prev_sel else WHITE)
+        self._hovered_article_id = item_id
+        if item_id is not None and item_id in self._article_row_widgets and item_id not in self.selected_ids:
+            self._apply_article_row_bg(self._article_row_widgets[item_id], SURFACE_HOVER)
+
+    def _on_article_rows_leave(self, event: tk.Event) -> None:
+        container = self.rows._parent_frame
+        target = container.winfo_containing(event.x_root, event.y_root)
+        if _is_descendant(target, container):
+            return
+        self._set_hovered_article(None)
 
     def _render_rows(self) -> None:
         if self.view != 'library':
@@ -2103,8 +2476,8 @@ class DesktopApp:
         for key, widgets in self.stat_tabs.items():
             active = self.status_filter == key
             widgets['text'].configure(
-                text_color=GREEN if active else MUTED,
-                font=(FONT, 13, 'bold' if active else 'normal'),
+                fg=GREEN if active else MUTED,
+                font=self._tk_font(13, bold=active),
             )
             widgets['count'].configure(
                 text=str(counts[key]),
@@ -2112,7 +2485,7 @@ class DesktopApp:
                 fg_color=GREEN_SOFT if active else SURFACE_SUBTLE,
                 font=(FONT, 11, 'bold' if active else 'normal'),
             )
-            widgets['indicator'].configure(fg_color=GREEN if active else 'transparent')
+            widgets['indicator'].configure(fg_color=GREEN if active else BG)
 
         items = self.filtered_articles()
         pages = max(1, (len(items) + self.page_size - 1) // self.page_size)
@@ -2128,9 +2501,9 @@ class DesktopApp:
         running = state.get('status') == 'running'
         read_text = ' 继续读取' if state.get('status') == 'paused' else ' 读取中…' if running else ' 读取文章'
         self.read_btn.configure(text=read_text, state='disabled' if running or not self.selected_biz else 'normal')
-        if running and not self.pause_scan_btn.winfo_ismapped():
+        if running and self.pause_scan_btn.winfo_manager() != 'pack':
             self.pause_scan_btn.pack(side='left', padx=(0, 10), before=self.download_btn)
-        elif not running:
+        elif not running and self.pause_scan_btn.winfo_manager() == 'pack':
             self.pause_scan_btn.pack_forget()
 
         sel_count = len(self.selected_ids)
@@ -2175,28 +2548,48 @@ class DesktopApp:
             return
         self.table_signature = signature
 
+        self._hovered_article_id = None
+        self._article_row_widgets.clear()
         for child in self.rows.winfo_children():
             child.destroy()
         self.row_variables: dict[str, tk.BooleanVar] = {}
         self.select_all_var.set(bool(page_items) and all(x['id'] in self.selected_ids for x in page_items))
 
         if not page_items:
-            empty = ctk.CTkFrame(self.rows, fg_color='transparent')
+            empty = self._box(self.rows)
             empty.pack(fill='both', expand=True, pady=48)
-            ctk.CTkLabel(empty, text='', image=self.icons.get('empty_doc', '#8FA395', 46)).pack(pady=(0, 12))
-            self.label(
+            ctk.CTkLabel(
                 empty,
-                '还没有文章' if not query_active(self) else '没有找到匹配的文章',
-                size=17,
-                bold=True,
+                text='',
+                image=self.icons.get('empty_doc', '#8FA395', 46),
+                width=48,
+                height=48,
+                fg_color=WHITE,
+                bg_color=WHITE,
+            ).pack(pady=(0, 12))
+            tk.Label(
+                empty,
+                text='还没有文章' if not query_active(self) else '没有找到匹配的文章',
+                font=self._tk_font(17, bold=True),
+                fg=INK,
+                bg=WHITE,
+                bd=0,
+                highlightthickness=0,
+                padx=0,
+                pady=0,
             ).pack()
-            self.label(
+            tk.Label(
                 empty,
-                '连接微信并打开文章，选择左侧公众号后读取历史。'
+                text='连接微信并打开文章，选择左侧公众号后读取历史。'
                 if not self.selected_biz
                 else '点击上方“读取文章”，或调整搜索与筛选条件。',
-                color=MUTED,
-                size=12,
+                font=self._tk_font(12),
+                fg=MUTED,
+                bg=WHITE,
+                bd=0,
+                highlightthickness=0,
+                padx=0,
+                pady=0,
             ).pack(pady=(8, 12))
             if not self.selected_biz:
                 self.button(empty, '连接微信', self.toggle_connection, primary=True, width=124, height=36).pack(pady=4)
@@ -2209,7 +2602,7 @@ class DesktopApp:
             item_id = item['id']
             selected = item_id in self.selected_ids
             base_bg = SURFACE_SELECTED if selected else WHITE
-            row = ctk.CTkFrame(self.rows, fg_color=base_bg, corner_radius=0, height=54)
+            row = ctk.CTkFrame(self.rows, fg_color=base_bg, bg_color=WHITE, corner_radius=0, height=54)
             row.pack(fill='x')
             self._columns(row)
 
@@ -2224,6 +2617,7 @@ class DesktopApp:
                 checkbox_height=17,
                 corner_radius=4,
                 fg_color=GREEN,
+                bg_color=base_bg,
                 hover_color=GREEN_HOVER,
                 border_color='#AEB7AE',
                 command=lambda i=item_id, v=var: self.select_row(i, v.get()),
@@ -2274,6 +2668,7 @@ class DesktopApp:
                 color=s_color,
                 bold=(status == 'done'),
                 fg_color=s_bg,
+                bg_color=base_bg,
                 corner_radius=10,
                 width=64,
                 height=24,
@@ -2287,27 +2682,32 @@ class DesktopApp:
                 width=30,
                 height=30,
                 corner_radius=7,
-                fg_color='transparent',
+                fg_color=base_bg,
+                bg_color=base_bg,
                 hover_color=GREEN_SOFT,
                 command=lambda x=item: self.open_item(x) if x['status'] == 'done' else self.enqueue_items([x]),
             )
             action_btn.grid(row=0, column=4, padx=4)
 
-            # 整行 Hover 高亮与整行点击切换选中
-            def on_enter(_e: tk.Event, r: ctk.CTkFrame = row, tl: tk.Label = title_lbl, dl: tk.Label = date_lbl, sel: bool = selected) -> None:
-                if not sel:
-                    r.configure(fg_color=SURFACE_HOVER)
-                    tl.configure(bg=SURFACE_HOVER)
-                    dl.configure(bg=SURFACE_HOVER)
+            self._article_row_widgets[item_id] = {
+                'row': row,
+                'cb': cb,
+                'title_lbl': title_lbl,
+                'date_lbl': date_lbl,
+                'status_lbl': status_lbl,
+                'action_btn': action_btn,
+            }
 
-            def on_leave(e: tk.Event, r: ctk.CTkFrame = row, tl: tk.Label = title_lbl, dl: tk.Label = date_lbl, sel: bool = selected) -> None:
+            # 整行互斥 Hover 高亮与整行点击切换选中
+            def on_enter(_e: tk.Event, i: str = item_id) -> None:
+                self._set_hovered_article(i)
+
+            def on_leave(e: tk.Event, r: ctk.CTkFrame = row, i: str = item_id) -> None:
                 target = r.winfo_containing(e.x_root, e.y_root)
                 if _is_descendant(target, r):
                     return
-                bg = SURFACE_SELECTED if sel else WHITE
-                r.configure(fg_color=bg)
-                tl.configure(bg=bg)
-                dl.configure(bg=bg)
+                if self._hovered_article_id == i:
+                    self._set_hovered_article(None)
 
             def on_row_click(_e: tk.Event, i: str = item_id, sel: bool = selected) -> None:
                 self.select_row(i, not sel)
@@ -2318,7 +2718,7 @@ class DesktopApp:
             for w in (row, title_lbl, date_lbl, status_lbl):
                 w.bind('<Button-1>', on_row_click)
 
-            ctk.CTkFrame(self.rows, height=1, fg_color=LINE_SUBTLE).pack(fill='x')
+            ctk.CTkFrame(self.rows, height=1, fg_color=LINE_SUBTLE, bg_color=WHITE, corner_radius=0).pack(fill='x')
 
     def select_row(self, identity: str, checked: bool) -> None:
         if checked:
@@ -2362,8 +2762,9 @@ class DesktopApp:
 
     def scope_changed(self, value: str) -> None:
         if value == '自定义日期':
-            self.dates.pack(fill='x', pady=(0, 6), before=self.scan_label)
-        else:
+            if self.dates.winfo_manager() != 'pack':
+                self.dates.pack(fill='x', pady=(0, 6), before=self.scan_label)
+        elif self.dates.winfo_manager() == 'pack':
             self.dates.pack_forget()
 
     def read_articles(self) -> None:
@@ -2522,24 +2923,63 @@ class DesktopApp:
             child.destroy()
 
         if not items:
-            empty = ctk.CTkFrame(self.task_rows, fg_color='transparent')
+            empty = self._box(self.task_rows)
             empty.pack(fill='both', expand=True, pady=52)
-            ctk.CTkLabel(empty, text='', image=self.icons.get('empty_doc', '#8FA395', 46)).pack(pady=(0, 12))
-            self.label(empty, '还没有下载任务', size=17, bold=True).pack()
-            self.label(empty, '从文章库选择文章，或在“链接下载”中粘贴链接。', size=12, color=MUTED).pack(pady=(6, 0))
+            ctk.CTkLabel(
+                empty,
+                text='',
+                image=self.icons.get('empty_doc', '#8FA395', 46),
+                width=48,
+                height=48,
+                fg_color=WHITE,
+                bg_color=WHITE,
+            ).pack(pady=(0, 12))
+            tk.Label(
+                empty,
+                text='还没有下载任务',
+                font=self._tk_font(17, bold=True),
+                fg=INK,
+                bg=WHITE,
+                bd=0,
+                highlightthickness=0,
+                padx=0,
+                pady=0,
+            ).pack()
+            tk.Label(
+                empty,
+                text='从文章库选择文章，或在“链接下载”中粘贴链接。',
+                font=self._tk_font(12),
+                fg=MUTED,
+                bg=WHITE,
+                bd=0,
+                highlightthickness=0,
+                padx=0,
+                pady=0,
+            ).pack(pady=(6, 0))
             return
 
         for item in sorted(items, key=lambda x: x.get('updated', 0), reverse=True)[:120]:
             status = item['status']
-            row_wrap = ctk.CTkFrame(self.task_rows, fg_color=WHITE, corner_radius=0)
+            row_wrap = ctk.CTkFrame(self.task_rows, fg_color=WHITE, bg_color=WHITE, corner_radius=0)
             row_wrap.pack(fill='x', padx=14, pady=(8, 6))
 
-            top_row = ctk.CTkFrame(row_wrap, fg_color='transparent')
+            top_row = self._box(row_wrap)
             top_row.pack(fill='x')
 
-            text_col = ctk.CTkFrame(top_row, fg_color='transparent')
+            text_col = self._box(top_row)
             text_col.pack(side='left', fill='x', expand=True, padx=(0, 12))
-            self.label(text_col, item['title'][:52] + ('…' if len(item['title']) > 52 else ''), size=13, bold=True, anchor='w').pack(anchor='w')
+            tk.Label(
+                text_col,
+                text=item['title'][:52] + ('…' if len(item['title']) > 52 else ''),
+                font=self._tk_font(13, bold=True),
+                fg=INK,
+                bg=WHITE,
+                anchor='w',
+                bd=0,
+                highlightthickness=0,
+                padx=0,
+                pady=0,
+            ).pack(anchor='w')
 
             stats_summary = format_article_stats(item.get('stats'))
             detail = item.get('error') or stats_summary or '等待导出到本地文章库'
@@ -2556,7 +2996,7 @@ class DesktopApp:
             # 格式小徽标
             fmt_list = item.get('formats') or item.get('requested_formats') or []
             if fmt_list:
-                tags_row = ctk.CTkFrame(text_col, fg_color='transparent')
+                tags_row = self._box(text_col)
                 tags_row.pack(anchor='w', pady=(1, 2))
                 for fmt_name in fmt_list[:6]:
                     short = FORMAT_SHORT_NAMES.get(fmt_name, fmt_name)
@@ -2566,12 +3006,13 @@ class DesktopApp:
                         font=(FONT, 10),
                         text_color=MUTED,
                         fg_color=SURFACE_SUBTLE,
+                        bg_color=WHITE,
                         corner_radius=5,
                         height=18,
                         padx=6,
                     ).pack(side='left', padx=(0, 5))
 
-            right_col = ctk.CTkFrame(top_row, fg_color='transparent')
+            right_col = self._box(top_row)
             right_col.pack(side='right')
             if status == 'done':
                 s_color, s_bg = GREEN, GREEN_SOFT
@@ -2589,6 +3030,7 @@ class DesktopApp:
                 color=s_color,
                 bold=(status in ('done', 'downloading')),
                 fg_color=s_bg,
+                bg_color=WHITE,
                 corner_radius=10,
                 width=68,
                 height=25,
@@ -2611,6 +3053,7 @@ class DesktopApp:
                     height=4,
                     corner_radius=2,
                     fg_color=SURFACE_SUBTLE,
+                    bg_color=WHITE,
                     progress_color=GREEN,
                     mode='indeterminate',
                 )
@@ -2618,7 +3061,7 @@ class DesktopApp:
                 bar.start()
                 self._active_task_bars.append(bar)
 
-            ctk.CTkFrame(self.task_rows, height=1, fg_color=LINE_SUBTLE).pack(fill='x', padx=14)
+            ctk.CTkFrame(self.task_rows, height=1, fg_color=LINE_SUBTLE, bg_color=WHITE, corner_radius=0).pack(fill='x', padx=14)
 
     def toggle_queue(self) -> None:
         if self.exports.paused.is_set():
@@ -2671,13 +3114,13 @@ class DesktopApp:
 
     def connection_guide(self) -> None:
         dialog = ctk.CTkToplevel(self.root)
+        dialog.withdraw()
         dialog.title('添加公众号')
         dialog.transient(self.root)
         dialog.resizable(False, False)
         dialog.configure(fg_color=BG)
-        center_modal(self.root, dialog, 540, 390)
 
-        card = ctk.CTkFrame(dialog, fg_color=WHITE, corner_radius=12, border_width=1, border_color=LINE)
+        card = ctk.CTkFrame(dialog, fg_color=WHITE, bg_color=BG, corner_radius=12, border_width=1, border_color=LINE)
         card.pack(fill='both', expand=True, padx=18, pady=18)
 
         self.label(card, '打开一篇文章，开始整理这个公众号', size=18, bold=True).pack(anchor='w', padx=22, pady=(20, 4))
@@ -2688,7 +3131,7 @@ class DesktopApp:
             ('2', '在电脑微信中打开目标公众号任意一篇文章'),
             ('3', '公众号会自动出现在左侧，选中后点击“读取文章”'),
         ]:
-            step_box = ctk.CTkFrame(card, fg_color=SURFACE_SUBTLE, corner_radius=8)
+            step_box = ctk.CTkFrame(card, fg_color=SURFACE_SUBTLE, bg_color=WHITE, corner_radius=8)
             step_box.pack(fill='x', padx=22, pady=3)
             badge = ctk.CTkLabel(
                 step_box,
@@ -2696,6 +3139,7 @@ class DesktopApp:
                 font=(FONT, 11, 'bold'),
                 text_color='white',
                 fg_color=GREEN,
+                bg_color=SURFACE_SUBTLE,
                 corner_radius=10,
                 width=20,
                 height=20,
@@ -2715,6 +3159,7 @@ class DesktopApp:
             placeholder_text='https://mp.weixin.qq.com/s/...',
             height=36,
             fg_color=SURFACE_SUBTLE,
+            bg_color=WHITE,
             border_color=LINE,
             font=(MONO_FONT, 12),
         )
@@ -2736,12 +3181,14 @@ class DesktopApp:
             except ValueError:
                 messagebox.showerror('链接格式', '请粘贴完整的微信公众号文章链接。', parent=dialog)
 
-        btn_bar = ctk.CTkFrame(card, fg_color='transparent')
+        btn_bar = self._box(card)
         btn_bar.pack(side='bottom', fill='x', padx=22, pady=(12, 18))
         self.button(btn_bar, '复制新链接', copy, primary=True, width=124, height=34, icon_name='clipboard', icon_size=14).pack(side='right')
         self.button(btn_bar, '关闭', dialog.destroy, width=78, height=34).pack(side='right', padx=(0, 8))
 
         dialog.bind('<Escape>', lambda _: dialog.destroy())
+        center_modal(self.root, dialog, 540, 390)
+        dialog.deiconify()
         safe_grab_modal(dialog)
 
     def log(self, text: str) -> None:
@@ -2841,10 +3288,10 @@ class DesktopApp:
         dialog.resizable(False, False)
         dialog.transient(self.root)
 
-        frame = ctk.CTkFrame(dialog, fg_color=WHITE, corner_radius=12, border_width=1, border_color=LINE)
+        frame = ctk.CTkFrame(dialog, fg_color=WHITE, bg_color=BG, corner_radius=12, border_width=1, border_color=LINE)
         frame.pack(fill='both', expand=True, padx=18, pady=18)
 
-        header = ctk.CTkFrame(frame, fg_color='transparent')
+        header = self._box(frame)
         header.pack(fill='x', padx=22, pady=(20, 12))
         self.label(header, f'发现新版本 v{info.latest_version}', size=18, bold=True).pack(anchor='w')
         size_mb = f' · 约 {info.asset_size / (1024 * 1024):.1f} MB' if info.asset_size > 0 else ''
@@ -2861,13 +3308,13 @@ class DesktopApp:
             status_var_label.configure(text=hint_text)
             status_var_label.pack(anchor='w', padx=22, pady=(0, 10))
 
-        progress_bar = ctk.CTkProgressBar(frame, height=8, fg_color=LINE_SUBTLE, progress_color=GREEN)
+        progress_bar = ctk.CTkProgressBar(frame, height=8, fg_color=LINE_SUBTLE, bg_color=WHITE, progress_color=GREEN)
         progress_bar.set(0)
 
         cancel_event = threading.Event()
         downloading_flag = {'active': False}
 
-        btn_bar = ctk.CTkFrame(frame, fg_color='transparent')
+        btn_bar = self._box(frame)
         btn_bar.pack(side='bottom', fill='x', padx=22, pady=(6, 18))
 
         def open_release_page() -> None:

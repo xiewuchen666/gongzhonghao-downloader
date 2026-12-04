@@ -331,17 +331,20 @@ class ToastManager:
         frame = ctk.CTkFrame(
             self.host,
             fg_color=WHITE,
+            bg_color=BG,
             corner_radius=10,
             border_width=1,
             border_color=border,
         )
-        dot = ctk.CTkFrame(frame, width=8, height=8, corner_radius=4, fg_color=accent)
+        dot = ctk.CTkFrame(frame, width=8, height=8, corner_radius=4, fg_color=accent, bg_color=WHITE)
         dot.pack(side='left', padx=(14, 8), pady=11)
         ctk.CTkLabel(
             frame,
             text=text,
             font=(FONT, 12),
             text_color=INK,
+            fg_color=WHITE,
+            bg_color=WHITE,
         ).pack(side='left', padx=(0, 16), pady=9)
         frame.place(relx=1.0, rely=1.0, x=-28, y=-44, anchor='se')
         frame.lift()
@@ -430,7 +433,7 @@ def show_confirm_modal(
     dialog.resizable(False, False)
     dialog.configure(fg_color=BG)
 
-    card = ctk.CTkFrame(dialog, fg_color=WHITE, corner_radius=12, border_width=1, border_color=LINE)
+    card = ctk.CTkFrame(dialog, fg_color=WHITE, bg_color=BG, corner_radius=12, border_width=1, border_color=LINE)
     card.pack(fill='both', expand=True, padx=16, pady=16)
 
     def _close_dialog() -> None:
@@ -448,7 +451,7 @@ def show_confirm_modal(
         _close_dialog()
 
     # 先固定底部按钮栏，避免长文案将按钮挤出可视区域
-    actions = ctk.CTkFrame(card, fg_color='transparent')
+    actions = ctk.CTkFrame(card, fg_color=WHITE, bg_color=WHITE, corner_radius=0)
     actions.pack(side='bottom', fill='x', padx=20, pady=(0, 16))
 
     ctk.CTkButton(
@@ -460,6 +463,7 @@ def show_confirm_modal(
         corner_radius=8,
         font=(FONT, 12, 'bold'),
         fg_color=DANGER if danger else GREEN,
+        bg_color=WHITE,
         hover_color='#9E3D2E' if danger else GREEN_HOVER,
         text_color='white',
     ).pack(side='right')
@@ -473,13 +477,14 @@ def show_confirm_modal(
         corner_radius=8,
         font=(FONT, 12),
         fg_color=WHITE,
+        bg_color=WHITE,
         hover_color=SURFACE_HOVER,
         text_color=INK,
         border_width=1,
         border_color=LINE,
     ).pack(side='right', padx=(0, 10))
 
-    ctk.CTkLabel(card, text=title, font=(FONT, 16, 'bold'), text_color=INK, anchor='w').pack(
+    ctk.CTkLabel(card, text=title, font=(FONT, 16, 'bold'), text_color=INK, fg_color=WHITE, bg_color=WHITE, anchor='w').pack(
         anchor='w', padx=20, pady=(18, 8)
     )
     ctk.CTkLabel(
@@ -487,6 +492,8 @@ def show_confirm_modal(
         text=message,
         font=(FONT, 12),
         text_color=MUTED,
+        fg_color=WHITE,
+        bg_color=WHITE,
         wraplength=368,
         justify='left',
         anchor='w',
@@ -512,13 +519,14 @@ def show_text_modal(parent: tk.Misc, title: str, content: str) -> None:
     dialog.transient(parent)
     dialog.configure(fg_color=BG)
 
-    header = ctk.CTkFrame(dialog, fg_color='transparent')
+    header = ctk.CTkFrame(dialog, fg_color=BG, bg_color=BG, corner_radius=0)
     header.pack(fill='x', padx=22, pady=(18, 10))
-    ctk.CTkLabel(header, text=title, font=(FONT, 17, 'bold'), text_color=INK).pack(side='left')
+    ctk.CTkLabel(header, text=title, font=(FONT, 17, 'bold'), text_color=INK, fg_color=BG, bg_color=BG).pack(side='left')
 
     box = ctk.CTkTextbox(
         dialog,
         fg_color=WHITE,
+        bg_color=BG,
         text_color=INK,
         border_width=1,
         border_color=LINE,
@@ -538,6 +546,7 @@ def show_text_modal(parent: tk.Misc, title: str, content: str) -> None:
         corner_radius=8,
         font=(FONT, 12),
         fg_color=WHITE,
+        bg_color=BG,
         hover_color=SURFACE_HOVER,
         text_color=INK,
         border_width=1,

@@ -550,6 +550,38 @@ class BatchAccountUITests(unittest.TestCase):
                 app.toggle_account_batch_mode()
                 self.assertEqual(app.account_batch_bar.winfo_manager(), '')
                 self.assertEqual(app.account_manage_btn.cget('text'), '管理')
+
+                # 顶部与底部导航项无嵌套 CTkButton 100ms 动画闪烁，切页与互斥悬停背景完全同步
+                for nav_key in ('links', 'downloads', 'settings', 'library'):
+                    app._set_hovered_nav(nav_key)
+                    app.show_view(nav_key)
+                    self.assertEqual(app._nav_widgets[nav_key]['row'].cget('fg_color'), desktop_ui.SIDE_ACTIVE)
+                    self.assertEqual(app._nav_widgets[nav_key]['title_lbl'].cget('bg'), desktop_ui.SIDE_ACTIVE)
+                    self.assertEqual(tk.Misc.cget(app._nav_widgets[nav_key]['icon_lbl'], 'bg'), desktop_ui.SIDE_ACTIVE)
+                    for other_key in ('library', 'links', 'downloads', 'settings'):
+                        if other_key != nav_key:
+                            self.assertEqual(app._nav_widgets[other_key]['row'].cget('fg_color'), desktop_ui.SIDE)
+                            self.assertEqual(app._nav_widgets[other_key]['title_lbl'].cget('bg'), desktop_ui.SIDE)
+                app._set_hovered_nav(None)
+
+                # 全窗口组件树不得残留任何 fg_color/bg_color == 'transparent' 的 CTk 控件，杜绝深色模式灰块与点击阴影
+                app._toggle_extras_popover(app.extras_trigger_buttons[0])
+                app.toast.show('测试', kind='info')
+                transparent_widgets: list[str] = []
+
+                def collect_transparent(w: tk.Misc, path: str = 'root') -> None:
+                    if isinstance(w, ctk.CTkBaseClass):
+                        fg = getattr(w, '_fg_color', None)
+                        bg = getattr(w, '_bg_color', None)
+                        if fg == 'transparent' or bg == 'transparent':
+                            transparent_widgets.append(f'{path}:{fg}/{bg}')
+                    for idx, child in enumerate(w.winfo_children()):
+                        collect_transparent(child, f'{path}/{type(child).__name__}[{idx}]')
+
+                collect_transparent(root)
+                self.assertEqual(transparent_widgets, [])
+                app._close_extras_popover()
+                app.toast.hide()
             finally:
                 app.closed = True
                 app.exports.close()
