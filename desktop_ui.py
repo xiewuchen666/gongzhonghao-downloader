@@ -217,6 +217,7 @@ class DesktopApp:
         self.download_signature: Any = None
         self._pager_signature: Any = None
         self._account_row_widgets: dict[str, dict[str, Any]] = {}
+        self._hovered_account_biz: Optional[str] = None
         self._active_task_bars: list[ctk.CTkProgressBar] = []
         self.account_batch_mode = False
         self.batch_account_bizs: set[str] = set()
@@ -262,6 +263,15 @@ class DesktopApp:
         self.root.after(300, self._refresh)
         self.show_view('library')
         self.run(self.engine.start)
+
+    def _tk_font(self, size: int, bold: bool = False) -> tuple[Any, ...]:
+        """按当前窗口缩放换算原生 tk.Label 像素字号，保持与 CTkLabel 一致。"""
+        try:
+            scale = float(ctk.ScalingTracker.get_widget_scaling(self.root) or 1.0)
+        except (AttributeError, TypeError, ValueError, tk.TclError):
+            scale = 1.0
+        px = -max(1, abs(round(size * scale)))
+        return (FONT, px, 'bold') if bold else (FONT, px)
 
     def label(self, parent: tk.Misc, text: str = '', size: int = 13, color: str = INK, bold: bool = False, **kwargs: Any) -> ctk.CTkLabel:
         """创建统一字体的文本标签。"""
@@ -458,10 +468,13 @@ class DesktopApp:
             side,
             height=60,
             fg_color=SIDE,
+            bg_color=SIDE,
+            corner_radius=0,
             scrollbar_button_color='#244839',
             scrollbar_button_hover_color=SIDE_ACTIVE,
         )
         self.account_box.pack(fill='both', expand=True, padx=10, pady=10)
+        self.account_box._parent_frame.bind('<Leave>', self._on_account_box_leave, add='+')
 
         # ====== 右侧暖米白工作区 ======
         self.main = ctk.CTkFrame(self.root, corner_radius=0, fg_color=BG)
@@ -529,7 +542,7 @@ class DesktopApp:
         stats_bar.pack(fill='x')
         self.stat_tabs: dict[str, dict[str, Any]] = {}
         for key, title in [('all', '全部文章'), ('done', '已下载'), ('pending', '待下载'), ('failed', '失败')]:
-            tab = ctk.CTkFrame(stats_bar, fg_color='transparent', width=10, cursor='hand2')
+            tab = ctk.CTkFrame(stats_bar, fg_color='transparent', width=10, cursor='pointinghand' if IS_MAC else 'hand2')
             tab.pack(side='left', padx=(0, 16))
 
             inner = ctk.CTkFrame(tab, fg_color='transparent', width=10)
@@ -1495,37 +1508,87 @@ class DesktopApp:
             self.account_batch_bar.pack_forget()
 
     def _apply_account_row_bg(self, widgets: dict[str, Any], bg: str, bold: Optional[bool] = None) -> None:
-        """同步更新侧栏公众号行及其子标签背景，防止 CustomTkinter 透明背景重绘出现灰色阴影方块。"""
+        """同步更新侧栏公众号行及其子控件背景，彻底避免 macOS 深色模式 Canvas 灰块或旧底色残影。"""
         row = widgets['row']
+        if not row.winfo_exists():
+            return
         row.configure(fg_color=bg)
-        for key in ('avatar_lbl', 'name_lbl', 'count_lbl'):
+        for key in ('name_lbl', 'count_lbl'):
             lbl = widgets.get(key)
-            if lbl is not None:
-                lbl.configure(fg_color=bg, bg_color=bg)
-        cb = widgets.get('cb')
-        if cb is not None:
-            cb.configure(bg_color=bg)
+            if lbl is not None and lbl.winfo_exists():
+                lbl.configure(bg=bg)
+        avatar_lbl = widgets.get('avatar_lbl')
+        if avatar_lbl is not None and avatar_lbl.winfo_exists():
+            avatar_lbl.configure(fg_color=bg, bg_color=bg)
+            tk.Frame.configure(avatar_lbl, bg=bg)
+        for key in ('cb', 'del_btn'):
+            ctrl = widgets.get(key)
+            if ctrl is not None and ctrl.winfo_exists():
+                ctrl.configure(bg_color=bg)
+                tk.Frame.configure(ctrl, bg=bg)
         if bold is not None:
-            widgets['name_lbl'].configure(font=(FONT, 13, 'bold' if bold else 'normal'))
+            name_lbl = widgets.get('name_lbl')
+            if name_lbl is not None and name_lbl.winfo_exists():
+                name_lbl.configure(font=self._tk_font(13, bold=bold))
+
+    def _set_hovered_account(self, biz: Optional[str]) -> None:
+        """统一管理侧栏单行 Hover 状态，避免快速滑过或弹窗取消后残留阴影。"""
+        prev = self._hovered_account_biz
+        if prev == biz:
+            return
+        if prev is not None and prev in self._account_row_widgets:
+            prev_widgets = self._account_row_widgets[prev]
+            prev_active = (prev in self.batch_account_bizs) if self.account_batch_mode else (prev == self.selected_biz)
+            self._apply_account_row_bg(prev_widgets, SIDE_ACTIVE if prev_active else SIDE)
+            if not self.account_batch_mode:
+                prev_db = prev_widgets.get('del_btn')
+                prev_cl = prev_widgets.get('count_lbl')
+                if prev_db is not None and prev_db.winfo_exists() and prev_db.winfo_manager() == 'pack':
+                    prev_db.pack_forget()
+                if prev_cl is not None and prev_cl.winfo_exists() and prev_cl.winfo_manager() != 'pack':
+                    prev_cl.pack(side='right', padx=(4, 10))
+        self._hovered_account_biz = biz
+        if biz is not None and biz in self._account_row_widgets:
+            widgets = self._account_row_widgets[biz]
+            is_active = (biz in self.batch_account_bizs) if self.account_batch_mode else (biz == self.selected_biz)
+            if not is_active:
+                self._apply_account_row_bg(widgets, SIDE_HOVER)
+            if not self.account_batch_mode:
+                cl = widgets.get('count_lbl')
+                db = widgets.get('del_btn')
+                if cl is not None and cl.winfo_exists() and cl.winfo_manager() == 'pack':
+                    cl.pack_forget()
+                if db is not None and db.winfo_exists() and db.winfo_manager() != 'pack':
+                    db.pack(side='right', padx=(2, 6))
+
+    def _on_account_box_leave(self, event: tk.Event) -> None:
+        container = self.account_box._parent_frame
+        target = container.winfo_containing(event.x_root, event.y_root)
+        if _is_descendant(target, container):
+            return
+        self._set_hovered_account(None)
 
     def _sync_account_row_styles(self) -> None:
         """原地更新侧栏公众号行的选中/勾选高亮，避免销毁重建导致闪屏。"""
         for biz, widgets in self._account_row_widgets.items():
             if self.account_batch_mode:
                 checked = biz in self.batch_account_bizs
-                self._apply_account_row_bg(widgets, SIDE_ACTIVE if checked else SIDE, bold=checked)
+                bg = SIDE_ACTIVE if checked else (SIDE_HOVER if biz == self._hovered_account_biz else SIDE)
+                self._apply_account_row_bg(widgets, bg, bold=checked)
                 cb_var = widgets.get('cb_var')
                 if cb_var is not None and cb_var.get() != checked:
                     cb_var.set(checked)
             else:
                 is_selected = biz == self.selected_biz
-                self._apply_account_row_bg(widgets, SIDE_ACTIVE if is_selected else SIDE, bold=is_selected)
+                bg = SIDE_ACTIVE if is_selected else (SIDE_HOVER if biz == self._hovered_account_biz else SIDE)
+                self._apply_account_row_bg(widgets, bg, bold=is_selected)
 
     def toggle_account_batch_mode(self) -> None:
         accounts = self.store.accounts()
         if not accounts and not self.account_batch_mode:
             self.toast.show('当前没有可管理的公众号', kind='info')
             return
+        self._hovered_account_biz = None
         self.account_batch_mode = not self.account_batch_mode
         self.batch_account_bizs.clear()
         self.account_signature = None
@@ -1581,6 +1644,7 @@ class DesktopApp:
                 self.root.after(10, self._refresh_once)
             return
         self.account_signature = signature
+        self._hovered_account_biz = None
         self._account_row_widgets.clear()
 
         for child in self.account_box.winfo_children():
@@ -1601,7 +1665,7 @@ class DesktopApp:
             is_active = (biz in self.batch_account_bizs) if self.account_batch_mode else (biz == self.selected_biz)
             base_bg = SIDE_ACTIVE if is_active else SIDE
 
-            row = ctk.CTkFrame(self.account_box, fg_color=base_bg, bg_color=SIDE, corner_radius=8, height=38, cursor='hand2')
+            row = ctk.CTkFrame(self.account_box, fg_color=base_bg, bg_color=SIDE, corner_radius=8, height=38)
             row.pack(fill='x', pady=2, padx=2)
             row.pack_propagate(False)
 
@@ -1613,7 +1677,8 @@ class DesktopApp:
                     row,
                     text='',
                     variable=cb_var,
-                    width=20,
+                    width=18,
+                    height=18,
                     checkbox_width=16,
                     checkbox_height=16,
                     corner_radius=4,
@@ -1630,55 +1695,48 @@ class DesktopApp:
                 avatar_pad = (9, 8)
                 max_chars = 9
 
-            avatar_lbl = ctk.CTkLabel(row, text='', image=self.icons.avatar(biz, account['name'], 22), fg_color=base_bg, bg_color=base_bg)
+            avatar_lbl = ctk.CTkLabel(
+                row,
+                text='',
+                image=self.icons.avatar(biz, account['name'], 22),
+                width=22,
+                height=22,
+                fg_color=base_bg,
+                bg_color=base_bg,
+            )
             avatar_lbl.pack(side='left', padx=avatar_pad)
 
             display_name = account['name'][:max_chars] + ('…' if len(account['name']) > max_chars else '')
-            name_lbl = self.label(
+            name_lbl = tk.Label(
                 row,
-                display_name,
-                size=13,
-                color=SIDE_TEXT,
-                bold=is_active,
+                text=display_name,
+                font=self._tk_font(13, bold=is_active),
+                fg=SIDE_TEXT,
+                bg=base_bg,
                 anchor='w',
-                fg_color=base_bg,
-                bg_color=base_bg,
+                bd=0,
+                highlightthickness=0,
+                padx=0,
+                pady=0,
             )
             name_lbl.pack(side='left', fill='x', expand=True)
 
             # 默认显示文章总数，普通模式下 Hover 时切换为柔和的移除按钮
-            count_lbl = self.label(row, str(count_val) if count_val else '', size=11, color=SIDE_MUTED, fg_color=base_bg, bg_color=base_bg)
+            count_lbl = tk.Label(
+                row,
+                text=str(count_val) if count_val else '',
+                font=self._tk_font(11),
+                fg=SIDE_MUTED,
+                bg=base_bg,
+                bd=0,
+                highlightthickness=0,
+                padx=0,
+                pady=0,
+            )
             count_lbl.pack(side='right', padx=(4, 10))
 
-            row_widgets = {
-                'row': row,
-                'cb': cb,
-                'avatar_lbl': avatar_lbl,
-                'name_lbl': name_lbl,
-                'count_lbl': count_lbl,
-                'cb_var': cb_var,
-            }
-            self._account_row_widgets[biz] = row_widgets
-
-            if self.account_batch_mode:
-                def on_batch_enter(_event: tk.Event, rw: dict[str, Any] = row_widgets, b: str = biz) -> None:
-                    if b not in self.batch_account_bizs:
-                        self._apply_account_row_bg(rw, SIDE_HOVER)
-
-                def on_batch_leave(event: tk.Event, rw: dict[str, Any] = row_widgets, b: str = biz) -> None:
-                    r = rw['row']
-                    target = r.winfo_containing(event.x_root, event.y_root)
-                    if _is_descendant(target, r):
-                        return
-                    self._apply_account_row_bg(rw, SIDE_ACTIVE if b in self.batch_account_bizs else SIDE)
-
-                hover_targets: tuple[Any, ...] = (row, cb, avatar_lbl, name_lbl, count_lbl) if cb is not None else (row, avatar_lbl, name_lbl, count_lbl)
-                for w in hover_targets:
-                    w.bind('<Enter>', on_batch_enter)
-                    w.bind('<Leave>', on_batch_leave)
-                for w in (row, avatar_lbl, name_lbl, count_lbl):
-                    w.bind('<Button-1>', lambda _, b=biz: self.toggle_account_batch_item(b))
-            else:
+            del_btn: Optional[ctk.CTkButton] = None
+            if not self.account_batch_mode:
                 del_btn = ctk.CTkButton(
                     row,
                     text='',
@@ -1687,32 +1745,45 @@ class DesktopApp:
                     height=22,
                     corner_radius=6,
                     fg_color='transparent',
+                    bg_color=base_bg,
                     hover_color=DANGER_HOVER,
                     command=lambda a=account: self.delete_account(a),
                 )
 
-                def on_enter(_event: tk.Event, rw: dict[str, Any] = row_widgets, b: str = biz, cl: ctk.CTkLabel = count_lbl, db: ctk.CTkButton = del_btn) -> None:
-                    if b != self.selected_biz:
-                        self._apply_account_row_bg(rw, SIDE_HOVER)
-                    if cl.winfo_ismapped():
-                        cl.pack_forget()
-                    if not db.winfo_ismapped():
-                        db.pack(side='right', padx=(2, 6))
+            row_widgets = {
+                'row': row,
+                'cb': cb,
+                'avatar_lbl': avatar_lbl,
+                'name_lbl': name_lbl,
+                'count_lbl': count_lbl,
+                'del_btn': del_btn,
+                'cb_var': cb_var,
+            }
+            self._account_row_widgets[biz] = row_widgets
 
-                def on_leave(event: tk.Event, rw: dict[str, Any] = row_widgets, b: str = biz, cl: ctk.CTkLabel = count_lbl, db: ctk.CTkButton = del_btn) -> None:
-                    r = rw['row']
-                    target = r.winfo_containing(event.x_root, event.y_root)
-                    if _is_descendant(target, r):
-                        return
-                    self._apply_account_row_bg(rw, SIDE_ACTIVE if b == self.selected_biz else SIDE)
-                    if db.winfo_ismapped():
-                        db.pack_forget()
-                    if not cl.winfo_ismapped():
-                        cl.pack(side='right', padx=(4, 10))
+            def on_row_enter(_event: tk.Event, b: str = biz) -> None:
+                self._set_hovered_account(b)
 
-                for w in (row, avatar_lbl, name_lbl, count_lbl, del_btn):
-                    w.bind('<Enter>', on_enter)
-                    w.bind('<Leave>', on_leave)
+            def on_row_leave(event: tk.Event, r: ctk.CTkFrame = row, b: str = biz) -> None:
+                target = r.winfo_containing(event.x_root, event.y_root)
+                if _is_descendant(target, r):
+                    return
+                if self._hovered_account_biz == b:
+                    self._set_hovered_account(None)
+
+            hover_targets: list[Any] = [row, avatar_lbl, name_lbl, count_lbl]
+            if cb is not None:
+                hover_targets.append(cb)
+            if del_btn is not None:
+                hover_targets.append(del_btn)
+            for w in hover_targets:
+                w.bind('<Enter>', on_row_enter)
+                w.bind('<Leave>', on_row_leave)
+
+            if self.account_batch_mode:
+                for w in (row, avatar_lbl, name_lbl, count_lbl):
+                    w.bind('<Button-1>', lambda _, b=biz: self.toggle_account_batch_item(b))
+            else:
                 for w in (row, avatar_lbl, name_lbl, count_lbl):
                     w.bind('<Button-1>', lambda _, b=biz: self.select_account(b))
 
@@ -1775,6 +1846,7 @@ class DesktopApp:
         threading.Thread(target=worker, daemon=True).start()
 
     def delete_account(self, account: dict[str, Any]) -> None:
+        self._set_hovered_account(None)
         name = account['name']
         confirmed = show_confirm_modal(
             self.root,
@@ -2137,7 +2209,7 @@ class DesktopApp:
             item_id = item['id']
             selected = item_id in self.selected_ids
             base_bg = SURFACE_SELECTED if selected else WHITE
-            row = ctk.CTkFrame(self.rows, fg_color=base_bg, corner_radius=0, height=54, cursor='hand2')
+            row = ctk.CTkFrame(self.rows, fg_color=base_bg, corner_radius=0, height=54)
             row.pack(fill='x')
             self._columns(row)
 
@@ -2159,11 +2231,33 @@ class DesktopApp:
             cb.grid(row=0, column=0, padx=(12, 6), pady=16)
 
             title = _truncate_by_pixels(item['title'], title_budget_px)
-            title_lbl = self.label(row, title, size=13, color=INK, bold=selected, anchor='w')
+            title_lbl = tk.Label(
+                row,
+                text=title,
+                font=self._tk_font(13, bold=selected),
+                fg=INK,
+                bg=base_bg,
+                anchor='w',
+                bd=0,
+                highlightthickness=0,
+                padx=0,
+                pady=0,
+            )
             title_lbl.grid(row=0, column=1, sticky='ew', padx=(6, 12))
 
             date = _format_short_date(item.get('published'))
-            date_lbl = self.label(row, date, size=12, color=MUTED)
+            date_lbl = tk.Label(
+                row,
+                text=date,
+                font=self._tk_font(12),
+                fg=MUTED,
+                bg=base_bg,
+                anchor='w',
+                bd=0,
+                highlightthickness=0,
+                padx=0,
+                pady=0,
+            )
             date_lbl.grid(row=0, column=2, sticky='w', padx=6)
 
             status = item['status']
@@ -2200,15 +2294,20 @@ class DesktopApp:
             action_btn.grid(row=0, column=4, padx=4)
 
             # 整行 Hover 高亮与整行点击切换选中
-            def on_enter(_e: tk.Event, r: ctk.CTkFrame = row, sel: bool = selected) -> None:
+            def on_enter(_e: tk.Event, r: ctk.CTkFrame = row, tl: tk.Label = title_lbl, dl: tk.Label = date_lbl, sel: bool = selected) -> None:
                 if not sel:
                     r.configure(fg_color=SURFACE_HOVER)
+                    tl.configure(bg=SURFACE_HOVER)
+                    dl.configure(bg=SURFACE_HOVER)
 
-            def on_leave(e: tk.Event, r: ctk.CTkFrame = row, sel: bool = selected) -> None:
+            def on_leave(e: tk.Event, r: ctk.CTkFrame = row, tl: tk.Label = title_lbl, dl: tk.Label = date_lbl, sel: bool = selected) -> None:
                 target = r.winfo_containing(e.x_root, e.y_root)
                 if _is_descendant(target, r):
                     return
-                r.configure(fg_color=SURFACE_SELECTED if sel else WHITE)
+                bg = SURFACE_SELECTED if sel else WHITE
+                r.configure(fg_color=bg)
+                tl.configure(bg=bg)
+                dl.configure(bg=bg)
 
             def on_row_click(_e: tk.Event, i: str = item_id, sel: bool = selected) -> None:
                 self.select_row(i, not sel)

@@ -477,6 +477,31 @@ class BatchAccountUITests(unittest.TestCase):
                 self.assertEqual(app.account_batch_bar.winfo_manager(), '')
                 self.assertEqual(app.account_manage_btn.cget('text'), '管理')
 
+                # 侧栏公众号行不应设置抓手光标，且文本标签应使用原生 tk.Label 避免 macOS 深色模式 Canvas 灰块
+                for widgets in app._account_row_widgets.values():
+                    self.assertEqual(widgets['row'].cget('cursor'), '')
+                    self.assertIs(type(widgets['name_lbl']), tk.Label)
+                    self.assertIs(type(widgets['count_lbl']), tk.Label)
+
+                # 切换选中项后，所有子控件底层 tk bg 必须与当前行色完全一致
+                app.select_account('MzB==')
+                self.assertEqual(app._account_row_widgets['MzA==']['name_lbl'].cget('bg'), desktop_ui.SIDE)
+                self.assertEqual(tk.Misc.cget(app._account_row_widgets['MzA==']['avatar_lbl'], 'bg'), desktop_ui.SIDE)
+                self.assertEqual(app._account_row_widgets['MzB==']['name_lbl'].cget('bg'), desktop_ui.SIDE_ACTIVE)
+                self.assertEqual(tk.Misc.cget(app._account_row_widgets['MzB==']['avatar_lbl'], 'bg'), desktop_ui.SIDE_ACTIVE)
+
+                # 单行互斥悬停：滑到新行时自动清除上一行的 hover 背景与删除按钮
+                app._set_hovered_account('MzA==')
+                self.assertEqual(app._account_row_widgets['MzA==']['name_lbl'].cget('bg'), desktop_ui.SIDE_HOVER)
+                self.assertEqual(app._account_row_widgets['MzA==']['del_btn'].winfo_manager(), 'pack')
+                app._set_hovered_account('MzC==')
+                self.assertEqual(app._account_row_widgets['MzA==']['name_lbl'].cget('bg'), desktop_ui.SIDE)
+                self.assertEqual(app._account_row_widgets['MzA==']['del_btn'].winfo_manager(), '')
+                self.assertEqual(app._account_row_widgets['MzA==']['count_lbl'].winfo_manager(), 'pack')
+                self.assertEqual(app._account_row_widgets['MzC==']['name_lbl'].cget('bg'), desktop_ui.SIDE_HOVER)
+                app._set_hovered_account(None)
+                self.assertEqual(app._account_row_widgets['MzC==']['name_lbl'].cget('bg'), desktop_ui.SIDE)
+
                 # 点击「管理」进入批量选择模式（此前 pack(before=account_box) 会抛 TclError 中断）
                 app.toggle_account_batch_mode()
                 self.assertTrue(app.account_batch_mode)
