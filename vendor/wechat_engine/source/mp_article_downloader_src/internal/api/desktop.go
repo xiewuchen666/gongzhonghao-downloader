@@ -246,6 +246,7 @@ func fetchDesktopArchivePage(
 }
 
 func (c *APIClient) setupDesktop() {
+	c.setupWebDownloads()
 	c.archive = archive.New(filepath.Join(c.cfg.RootDir, "scans"), func(biz string, offset int) (archive.Page, error) {
 		page, err := fetchDesktopArchivePage(c.official.FetchMsgList, c.official.FetchArticleHistory, biz, offset)
 		if err != nil {

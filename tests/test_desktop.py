@@ -1,5 +1,6 @@
 import json
 import os
+import queue
 import tempfile
 import threading
 import unittest
@@ -189,6 +190,88 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(ws.cell(2, 9).value, 15)
         wb.close()
 
+    def test_web_download_uses_live_settings_and_reports_after_all_exports(self):
+        from desktop_ui import DesktopApp
+        from openpyxl import load_workbook
+
+        engine = MagicMock(connected=True)
+        engine.authenticate.side_effect = lambda client, biz, url: url
+        engine.fetch_article_stats.return_value = {'read_num': 123, 'old_like_num': 8, 'like_num': 2}
+        engine.fetch_article_comments.return_value = {
+            'enabled': True, 'total': 1,
+            'comments': [{'nick_name': '读者甲', 'content': '留言', 'like_num': 2, 'replies': []}],
+        }
+        client = WechatDownloader()
+        self.addCleanup(client.session.close)
+        work = DownloadQueue(self.store, self.root / 'web-output', engine=engine, client_factory=lambda: client)
+        self.addCleanup(work.close)
+
+        app = DesktopApp.__new__(DesktopApp)
+        app.engine = engine
+        app.store = self.store
+        app.exports = work
+        app.closing = False
+        app.format_vars = {'Markdown': MagicMock()}
+        app.format_vars['Markdown'].get.return_value = True
+        app.include_stats_var = MagicMock()
+        app.include_stats_var.get.return_value = True
+        app.include_comments_var = MagicMock()
+        app.include_comments_var.get.return_value = True
+        app.comment_format_var = MagicMock()
+        app.comment_format_var.get.return_value = 'Excel (.xlsx)'
+        app._web_download_statuses = {}
+        callbacks = queue.Queue()
+        app.post = callbacks.put
+
+        with patch.object(client, 'fetch_article', return_value=HTML + '<script>var comment_id = "888888";</script>'):
+            request = {'id': 'first', 'url': URL}
+            work.paused.set()
+            resume_submission = threading.Event()
+            started = threading.Event()
+            add_urls = self.store.add_urls
+
+            def blocked_add_urls(urls):
+                self.assertIsNot(threading.current_thread(), threading.main_thread())
+                started.set()
+                if not resume_submission.wait(3):
+                    raise AssertionError('界面线程没有及时返回')
+                return add_urls(urls)
+
+            with patch.object(self.store, 'add_urls', side_effect=blocked_add_urls) as add:
+                try:
+                    app._apply_web_downloads([request], {})
+                    self.assertTrue(started.wait(2))
+                    app._apply_web_downloads([request], {})
+                    self.assertEqual(app._web_download_statuses, {'first': 'submitting'})
+                    add.assert_called_once()
+                finally:
+                    resume_submission.set()
+                callbacks.get(timeout=3)()
+            self.assertEqual(app._web_download_statuses, {'first': 'queued'})
+            self.assertTrue(callbacks.empty())
+            work.paused.clear()
+            work.pending.join()
+            callbacks.get(timeout=3)()
+            self.assertEqual(app._web_download_statuses, {'first': 'done'})
+            result = self.store.articles()[0]
+            self.assertEqual(set(result['outputs']), {'Markdown', '留言Excel'})
+            self.assertIn('阅读 123 · 点赞 8 · 在看 2', Path(result['outputs']['Markdown']).read_text())
+            workbook = load_workbook(result['outputs']['留言Excel'])
+            self.addCleanup(workbook.close)
+            self.assertEqual(workbook.active.cell(2, 3).value, '读者甲')
+            app._apply_web_downloads([{'id': 'duplicate', 'url': URL}], {'first': 'done'})
+            callbacks.get(timeout=3)()
+            self.assertEqual(app._web_download_statuses, {'duplicate': 'saved'})
+
+            with patch('desktop_core.write_comments_excel', side_effect=DownloadError('Excel 写入失败')):
+                work.paused.set()
+                app._apply_web_downloads([{'id': 'broken', 'url': URL.replace('&mid=1', '&mid=2')}], {})
+                callbacks.get(timeout=3)()
+                work.paused.clear()
+                work.pending.join()
+            callbacks.get(timeout=3)()
+            self.assertEqual(app._web_download_statuses['broken'], 'failed')
+
     def test_engine_passive_cache_serves_stats_and_comments_without_session(self):
         with tempfile.TemporaryDirectory() as d:
             engine = WechatEngine(d, d)
@@ -203,6 +286,38 @@ class DesktopTests(unittest.TestCase):
                 comments = engine.fetch_article_comments('MzOther==', '777', URL)
             self.assertEqual(stats['read_num'], 321)
             self.assertEqual(comments['comments'][0]['like_num'], 6)
+
+    def test_library_reads_do_not_wait_for_persistence(self):
+        identity = self.store.articles()[0]['id']
+        write_started = threading.Event()
+        allow_write = threading.Event()
+        from desktop_core import atomic_json
+
+        def slow_write(path, data):
+            write_started.set()
+            if not allow_write.wait(3):
+                raise AssertionError('存储测试未及时解除阻塞')
+            atomic_json(path, data)
+
+        with patch('desktop_core.atomic_json', side_effect=slow_write):
+            thread = threading.Thread(
+                target=self.store.update,
+                args=(identity,),
+                kwargs={'status': 'queued', 'requested_formats': ['Markdown']},
+            )
+            thread.start()
+            reader = None
+            try:
+                self.assertTrue(write_started.wait(2))
+                result = queue.Queue()
+                reader = threading.Thread(target=lambda: result.put(self.store.active_download_count()))
+                reader.start()
+                self.assertEqual(result.get(timeout=1), 1)
+            finally:
+                allow_write.set()
+                thread.join(2)
+                if reader is not None:
+                    reader.join(2)
 
     def test_delete_account_removes_store_and_engine_session(self):
         self.store.set_setting('selected_biz', 'MzTest==')
@@ -598,6 +713,25 @@ class BatchAccountUITests(unittest.TestCase):
                             self.assertEqual(app._nav_widgets[other_key]['row'].cget('fg_color'), desktop_ui.SIDE)
                             self.assertEqual(app._nav_widgets[other_key]['title_lbl'].cget('bg'), desktop_ui.SIDE)
                 app._set_hovered_nav(None)
+
+                # 下载状态变化时保留其他任务的控件，避免重新绘制整个下载中心。
+                items = app.store.add_urls([
+                    'https://mp.weixin.qq.com/s/download-test-1',
+                    'https://mp.weixin.qq.com/s/download-test-2',
+                ])
+                first_id, second_id = (item['id'] for item in items)
+                for item in items:
+                    app.store.update(item['id'], status='queued', requested_formats=['Markdown'])
+                app.show_view('downloads')
+                unchanged_row = app._download_rows[second_id][1]
+                app.store.update(first_id, status='downloading')
+                app._render_downloads()
+                self.assertIs(app._download_rows[second_id][1], unchanged_row)
+                self.assertIs(app.task_rows.pack_slaves()[0], app._download_rows[first_id][1])
+                app.store.update(first_id, status='failed')
+                app._render_downloads()
+                self.assertIs(app._download_rows[second_id][1], unchanged_row)
+                app.show_view('library')
 
                 # 全窗口组件树不得残留任何 fg_color/bg_color == 'transparent' 的 CTk 控件，杜绝深色模式灰块与点击阴影
                 app._toggle_extras_popover(app.extras_trigger_buttons[0])

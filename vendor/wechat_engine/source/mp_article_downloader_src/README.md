@@ -8,6 +8,6 @@
 
 - `cmd/`: 命令行入口。
 - `internal/interceptor/`: 本地代理和页面注入。
-- `internal/interceptor/inject/src/officialaccount.js`: 公众号批量下载面板。
+- `internal/interceptor/inject/src/officialaccount.js`: 公众号文章页下载按钮和公众号识别。
 - `internal/officialaccount/`: 公众号凭证和历史消息接口。
 - `pkg/gopeed/pkg/officialaccount/`: 公众号文章抓取和格式导出。

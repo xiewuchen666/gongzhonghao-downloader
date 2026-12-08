@@ -5,6 +5,7 @@ import json
 import os
 import queue
 import re
+import stat
 import threading
 import time
 from collections import Counter
@@ -44,6 +45,7 @@ class LibraryStore:
     def __init__(self, path):
         self.path = Path(path)
         self.lock = threading.RLock()
+        self._write_lock = threading.RLock()
         try:
             self.data = json.loads(self.path.read_text(encoding='utf-8'))
         except (OSError, ValueError):
@@ -57,29 +59,40 @@ class LibraryStore:
         self.save()
 
     def save(self):
-        with self.lock:
+        # Serialize writes while allowing UI readers to copy the in-memory index.
+        with self._write_lock:
+            self._write_pending = True
             atomic_json(self.path, self.data)
+            self._write_pending = False
 
     def settings(self):
         with self.lock:
             return dict(self.data['settings'])
 
     def set_setting(self, key, value):
-        with self.lock:
-            self.data['settings'][key] = value
+        with self._write_lock:
+            with self.lock:
+                self.data['settings'][key] = value
             self.save()
 
     def sync_accounts(self, accounts):
-        with self.lock:
-            for account in accounts:
-                biz = account.get('biz', '')
-                if biz:
-                    self.data['accounts'][biz] = {
+        with self._write_lock:
+            changed = False
+            with self.lock:
+                for account in accounts:
+                    biz = account.get('biz', '')
+                    if not biz:
+                        continue
+                    entry = {
                         'biz': biz,
                         'name': account.get('nickname') or account.get('name') or '未命名公众号',
                         'effective': account.get('is_effective', False),
                     }
-            self.save()
+                    if self.data['accounts'].get(biz) != entry:
+                        self.data['accounts'][biz] = entry
+                        changed = True
+            if changed or self._write_pending:
+                self.save()
 
     def accounts(self):
         with self.lock:
@@ -98,66 +111,98 @@ class LibraryStore:
         targets = {str(b) for b in (bizs or ()) if b}
         if not targets:
             return
-        with self.lock:
-            for biz in targets:
-                self.data['accounts'].pop(biz, None)
-            if remove_articles:
-                self.data['articles'] = {
-                    aid: item for aid, item in self.data['articles'].items() if item.get('biz') not in targets
-                }
-            if self.data['settings'].get('selected_biz') in targets:
-                self.data['settings'].pop('selected_biz', None)
+        with self._write_lock:
+            with self.lock:
+                for biz in targets:
+                    self.data['accounts'].pop(biz, None)
+                if remove_articles:
+                    self.data['articles'] = {
+                        aid: item for aid, item in self.data['articles'].items() if item.get('biz') not in targets
+                    }
+                if self.data['settings'].get('selected_biz') in targets:
+                    self.data['settings'].pop('selected_biz', None)
             self.save()
 
     def merge(self, biz, articles):
-        with self.lock:
-            for source in articles:
-                try:
-                    url = public_url(source['url'])
-                except (KeyError, DownloadError, ValueError):
-                    continue
-                identity = hashlib.sha256(url.encode()).hexdigest()[:24]
-                old = self.data['articles'].get(identity, {})
-                old_biz = old.get('biz')
-                effective_biz = old_biz if (biz == 'links' and old_biz and old_biz != 'links') else biz
-                raw_title = str(source.get('title') or '').strip()
-                old_title = str(old.get('title') or '').strip()
-                if raw_title and not (raw_title == '待解析文章' and old_title and old_title != '待解析文章'):
-                    title = raw_title
-                else:
-                    title = old_title or raw_title or '公众号文章'
-                published = int(source.get('published') or 0) or int(old.get('published') or 0)
-                self.data['articles'][identity] = dict(
-                    old,
-                    id=identity,
-                    biz=effective_biz,
-                    url=url,
-                    title=title,
-                    published=published,
-                    status=old.get('status', 'pending'),
-                )
-            self.save()
+        with self._write_lock:
+            changed = False
+            with self.lock:
+                for source in articles:
+                    try:
+                        url = public_url(source['url'])
+                    except (KeyError, DownloadError, ValueError):
+                        continue
+                    identity = hashlib.sha256(url.encode()).hexdigest()[:24]
+                    old = self.data['articles'].get(identity, {})
+                    old_biz = old.get('biz')
+                    effective_biz = old_biz if (biz == 'links' and old_biz and old_biz != 'links') else biz
+                    raw_title = str(source.get('title') or '').strip()
+                    old_title = str(old.get('title') or '').strip()
+                    if raw_title and not (raw_title == '待解析文章' and old_title and old_title != '待解析文章'):
+                        title = raw_title
+                    else:
+                        title = old_title or raw_title or '公众号文章'
+                    published = int(source.get('published') or 0) or int(old.get('published') or 0)
+                    entry = dict(
+                        old,
+                        id=identity,
+                        biz=effective_biz,
+                        url=url,
+                        title=title,
+                        published=published,
+                        status=old.get('status', 'pending'),
+                    )
+                    if entry != old:
+                        self.data['articles'][identity] = entry
+                        changed = True
+            if changed or self._write_pending:
+                self.save()
 
     def add_urls(self, urls):
+        urls = [public_url(url) for url in urls]
         self.merge('links', [{'url': url, 'title': '待解析文章', 'published': 0} for url in urls])
-        identities = {hashlib.sha256(public_url(url).encode()).hexdigest()[:24] for url in urls}
-        return [dict(item, link_download=True) for item in self.articles() if item['id'] in identities]
-
-    def articles(self, biz=None):
+        identities = dict.fromkeys(hashlib.sha256(url.encode()).hexdigest()[:24] for url in urls)
         with self.lock:
-            items = [dict(v) for v in self.data['articles'].values() if biz is None or v['biz'] == biz]
-            for item in items:
-                if item.get('status') == 'done' and not self.complete(item, item.get('formats') or []):
-                    item['status'] = 'missing'
-            return sorted(items, key=lambda x: x.get('published', 0), reverse=True)
+            items = [
+                dict(self.data['articles'][identity], link_download=True)
+                for identity in identities if identity in self.data['articles']
+            ]
+        return self._verify_articles(items)
+
+    def articles(self, biz=None, *, downloads_only=False):
+        with self.lock:
+            items = [
+                dict(item) for item in self.data['articles'].values()
+                if (biz is None or item['biz'] == biz) and (not downloads_only or item.get('requested_formats'))
+            ]
+        return self._verify_articles(items)
+
+    def _verify_articles(self, items):
+        for item in items:
+            if item.get('status') == 'done' and not self.complete(item, item.get('formats') or []):
+                item['status'] = 'missing'
+        return sorted(items, key=lambda item: item.get('published', 0), reverse=True)
+
+    def active_download_count(self):
+        with self.lock:
+            return sum(
+                bool(item.get('requested_formats')) and item['status'] in ('queued', 'downloading')
+                for item in self.data['articles'].values()
+            )
 
     @staticmethod
     def complete(item, formats, include_stats=False, output_dir=None):
         outputs = item.get('outputs') or {}
-        if not formats or not all(
-            fmt in outputs and Path(outputs[fmt]).is_file() and Path(outputs[fmt]).stat().st_size > 0
-            for fmt in formats
-        ):
+        if not formats:
+            return False
+        try:
+            for fmt in formats:
+                if fmt not in outputs:
+                    return False
+                metadata = Path(outputs[fmt]).stat()
+                if not stat.S_ISREG(metadata.st_mode) or not metadata.st_size:
+                    return False
+        except OSError:
             return False
         if output_dir is not None:
             try:
@@ -188,18 +233,19 @@ class LibraryStore:
         """从本地文章库查询某个目录当前归属的文章 ID，无需在文章目录下写隐藏 JSON。"""
         target = str(Path(directory).resolve()).lower()
         with self.lock:
-            for item_id, item in self.data['articles'].items():
-                recorded = item.get('directory')
-                if recorded and str(Path(recorded).resolve()).lower() == target:
-                    return item_id
+            directories = [(item_id, item['directory']) for item_id, item in self.data['articles'].items() if item.get('directory')]
+        for item_id, recorded in directories:
+            if str(Path(recorded).resolve()).lower() == target:
+                return item_id
         return None
 
     def update(self, identity, **fields):
-        with self.lock:
-            entry = self.data['articles'].get(identity)
-            if entry is None:
-                return False
-            entry.update(fields, updated=time.time())
+        with self._write_lock:
+            with self.lock:
+                entry = self.data['articles'].get(identity)
+                if entry is None:
+                    return False
+                self.data['articles'][identity] = {**entry, **fields, 'updated': time.time()}
             self.save()
             return True
 
@@ -416,27 +462,33 @@ class DownloadQueue:
         self.thread = threading.Thread(target=self._work, daemon=True, name='article-exports')
         self.thread.start()
 
-    def enqueue(self, items, formats, include_stats=False):
+    def enqueue(self, items, formats, include_stats=False, *, on_complete=None, output_dir=None):
         formats = [fmt for fmt in ALL_FORMATS if fmt in formats]
         if not formats:
             raise DownloadError('请至少选择一种保存格式。')
+        output = self.output_dir if output_dir is None else Path(output_dir)
         added = skipped = 0
         with self.lock:
+            if self.stopped.is_set():
+                raise DownloadError('下载队列正在关闭。')
             for item in items:
                 if item['id'] in self.active_ids or self.store.complete(
-                    item, formats, include_stats=include_stats, output_dir=self.output_dir
+                    item, formats, include_stats=include_stats, output_dir=output
                 ):
                     skipped += 1
                     continue
-                self.active_ids.add(item['id'])
-                self.store.update(
+                queued = self.store.update(
                     item['id'],
                     status='queued',
                     error='',
                     requested_formats=formats,
                     include_stats=bool(include_stats),
                 )
-                self.pending.put((dict(item), formats, self.output_dir, bool(include_stats)))
+                if not queued:
+                    skipped += 1
+                    continue
+                self.active_ids.add(item['id'])
+                self.pending.put((dict(item), formats, output, bool(include_stats), on_complete))
                 added += 1
         self.notify()
         return added, skipped
@@ -447,7 +499,8 @@ class DownloadQueue:
                 job = self.pending.get(timeout=.2)
             except queue.Empty:
                 continue
-            item, formats, output, include_stats = job
+            item, formats, output, include_stats, on_complete = job
+            saved = False
             while self.paused.is_set() and not self.stopped.wait(.2):
                 pass
             try:
@@ -459,8 +512,9 @@ class DownloadQueue:
                 self.store.update(item['id'], status='downloading', error='')
                 self.notify()
                 changes = self.export(item, formats, output, include_stats=include_stats)
-                self.store.update(item['id'], status='done', error='', **changes)
-                self.log('已保存：' + changes['title'])
+                saved = self.store.update(item['id'], status='done', error='', **changes)
+                if saved:
+                    self.log('已保存：' + changes['title'])
             except Exception as exc:
                 from account_history import redact
                 reason = redact(str(exc)) if isinstance(exc, DownloadError) else '下载未完成，请检查网络连接后重试。'
@@ -469,6 +523,11 @@ class DownloadQueue:
             finally:
                 with self.lock:
                     self.active_ids.discard(item['id'])
+                if on_complete is not None:
+                    try:
+                        on_complete(saved)
+                    except Exception:
+                        self.log('网页下载状态更新失败。')
                 self.pending.task_done()
                 self.notify()
             self.stopped.wait(1)

@@ -36,14 +36,20 @@ func CreateOfficialAccountInterceptorPlugin(cfg *OfficialAccountConfig, files *i
 	return &proxy.Plugin{
 		Match: "qq.com",
 		OnRequest: func(ctx proxy.Context) {
-			if ctx.Req().URL.Hostname() != "mp.weixin.qq.com" {
+			request := ctx.Req()
+			if request.URL.Hostname() != "mp.weixin.qq.com" {
 				return
 			}
-			query, err := url.ParseQuery(ctx.Req().URL.RawQuery)
+			if !cfg.Disabled && isArticlePage(request.URL.Path) && request.Header != nil {
+				// A conditional 304 has no document body to attach the download button to.
+				request.Header.Del("If-None-Match")
+				request.Header.Del("If-Modified-Since")
+			}
+			query, err := url.ParseQuery(request.URL.RawQuery)
 			if err != nil {
 				return
 			}
-			rememberSessionFromRequest(query, ctx.Req().Header.Get("Cookie"))
+			rememberSessionFromRequest(query, request.Header.Get("Cookie"))
 		},
 		OnResponse: func(ctx proxy.Context) {
 			resp_content_type := strings.ToLower(ctx.GetResponseHeader("Content-Type"))
@@ -110,10 +116,17 @@ func CreateOfficialAccountInterceptorPlugin(cfg *OfficialAccountConfig, files *i
 					script_pagespy2 := fmt.Sprintf(`<script%s>%s</script>`, script_attr, files.JSDebug)
 					inserted_scripts += script_pagespy + script_pagespy2
 				}
-				html = strings.Replace(html, "</body>", inserted_scripts+"</body>", 1)
-				ctx.SetResponseBody(html)
+				injected := strings.Replace(html, "</body>", inserted_scripts+"</body>", 1)
+				if injected != html && isArticlePage(pathname) {
+					ctx.SetResponseHeader("Cache-Control", "private, no-store")
+				}
+				ctx.SetResponseBody(injected)
 				return
 			}
 		},
 	}
+}
+
+func isArticlePage(path string) bool {
+	return path == "/s" || strings.HasPrefix(path, "/s/")
 }

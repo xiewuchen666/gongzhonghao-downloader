@@ -202,6 +202,7 @@ class DesktopApp:
         self.closed = False
         self.closing = False
         self.events: queue.Queue[Callable[[], None]] = queue.Queue()
+        self._redraw_requested = threading.Event()
         self.data_dir = Path(data_dir) if data_dir else default_data_dir()
         if IS_WINDOWS:
             icon_path = resource_dir() / 'assets/wechat_downloader.ico'
@@ -224,7 +225,6 @@ class DesktopApp:
         self.page = 1
         self.page_size = 12
         self.table_signature: Any = None
-        self.download_signature: Any = None
         self._pager_signature: Any = None
         self._account_row_widgets: dict[str, dict[str, Any]] = {}
         self._nav_widgets: dict[str, dict[str, Any]] = {}
@@ -232,7 +232,8 @@ class DesktopApp:
         self._hovered_account_biz: Optional[str] = None
         self._hovered_article_id: Optional[str] = None
         self._article_row_widgets: dict[str, dict[str, Any]] = {}
-        self._active_task_bars: list[ctk.CTkProgressBar] = []
+        self._download_rows: dict[str, tuple[tuple[Any, ...], tk.Frame, Optional[ctk.CTkProgressBar]]] = {}
+        self._empty_downloads: Optional[ctk.CTkFrame] = None
         self.account_batch_mode = False
         self.batch_account_bizs: set[str] = set()
         self.scan_state: dict[str, Any] = {}
@@ -240,6 +241,7 @@ class DesktopApp:
         self.operation_busy = False
         self._operation_count = 0
         self.refresh_busy = False
+        self._web_download_statuses: dict[str, str] = {}
         self.deleted_biz_until: dict[str, float] = {}
         self._deleted_lock = threading.Lock()
         self.messages: list[str] = []
@@ -1692,7 +1694,14 @@ class DesktopApp:
             except Exception as exc:
                 LOGGER.exception('界面事件回调执行失败: %s', exc)
                 self.log('界面更新未完成，请切换页面重试。')
-        self.root.after(70, self._drain)
+        if not self.closed:
+            self.root.after(70, self._drain)
+            if self._redraw_requested.is_set():
+                self._redraw_requested.clear()
+                try:
+                    self._redraw()
+                except Exception:
+                    LOGGER.exception('下载助手界面刷新失败')
 
     def run(self, operation: Callable[[], Any], on_success: Optional[Callable[[Any], None]] = None) -> None:
         def worker() -> None:
@@ -1753,9 +1762,19 @@ class DesktopApp:
         if not self.refresh_busy and self.engine.process and self.engine.process.poll() is None:
             self.refresh_busy = True
             selected = self.selected_biz
+            web_statuses = (
+                {ticket: status for ticket, status in self._web_download_statuses.items() if status != 'submitting'}
+                if self.engine.connected else None
+            )
 
             def worker() -> None:
                 try:
+                    if web_statuses is not None:
+                        try:
+                            requests = self.engine.sync_web_downloads(web_statuses)
+                            self.post(lambda: self._apply_web_downloads(requests, web_statuses))
+                        except DownloadError:
+                            pass
                     accounts = self.engine.accounts()
                     accounts = [a for a in accounts if not self._is_biz_deleted(a.get('biz'))]
                     self.store.sync_accounts(accounts)
@@ -1771,6 +1790,54 @@ class DesktopApp:
             threading.Thread(target=worker, daemon=True).start()
         self.root.after(2000, self._refresh)
 
+    def _apply_web_downloads(self, requests: list[dict[str, str]], reported: dict[str, str]) -> None:
+        for ticket, status in reported.items():
+            if status != 'queued' and self._web_download_statuses.get(ticket) == status:
+                self._web_download_statuses.pop(ticket, None)
+        if self.closing or not self.engine.connected:
+            return
+        pending = {request['id']: request['url'] for request in requests if request['id'] not in self._web_download_statuses}
+        if not pending:
+            return
+        formats = self.formats()
+        if not formats:
+            self._web_download_statuses.update(dict.fromkeys(pending, 'unconfigured'))
+            return
+        self._web_download_statuses.update(dict.fromkeys(pending, 'submitting'))
+        threading.Thread(
+            target=self._enqueue_web_downloads,
+            args=(pending, formats, bool(self.include_stats_var.get()), self.exports.output_dir),
+            daemon=True,
+            name='web-download-submission',
+        ).start()
+
+    def _enqueue_web_downloads(self, pending: dict[str, str], formats: list[str], include_stats: bool, output: Path) -> None:
+        for ticket, url in pending.items():
+            def on_complete(saved: bool, job: str = ticket) -> None:
+                self.post(lambda: self._set_web_download_status(job, 'done' if saved else 'failed'))
+
+            try:
+                items = self.store.add_urls([url])
+                if not items:
+                    raise DownloadError('找不到这篇文章。')
+                added, _ = self.exports.enqueue(
+                    items, formats, include_stats=include_stats, on_complete=on_complete, output_dir=output,
+                )
+                if added:
+                    status = 'queued'
+                elif self.store.complete(items[0], formats, include_stats=include_stats, output_dir=output):
+                    status = 'saved'
+                else:
+                    status = 'active'
+            except Exception:
+                LOGGER.exception('网页下载入队失败')
+                status = 'rejected'
+            self.post(lambda job=ticket, result=status: self._set_web_download_status(job, result))
+
+    def _set_web_download_status(self, ticket: str, status: str) -> None:
+        if self._web_download_statuses.get(ticket) in ('submitting', 'queued'):
+            self._web_download_statuses[ticket] = status
+
     def _apply_refresh(self, state: dict[str, Any], biz: Optional[str]) -> None:
         if state and biz:
             self.scan_states[biz] = state
@@ -1785,7 +1852,7 @@ class DesktopApp:
             self._render_downloads()
 
     def changed(self) -> None:
-        self.post(self._redraw)
+        self._redraw_requested.set()
 
     def _redraw(self) -> None:
         self._update_downloads_badge()
@@ -1796,8 +1863,7 @@ class DesktopApp:
             self._render_downloads()
 
     def _update_downloads_badge(self) -> None:
-        items = [x for x in self.store.articles() if x.get('requested_formats')]
-        active_cnt = sum(x['status'] in ('downloading', 'queued') for x in items)
+        active_cnt = self.store.active_download_count()
         if active_cnt > 0:
             label_text = str(active_cnt) if active_cnt < 100 else '99+'
             self.downloads_badge.configure(text=label_text, width=max(22, 10 + len(label_text) * 7))
@@ -2134,7 +2200,6 @@ class DesktopApp:
                 self.selected_biz = None
                 self.scan_state = {}
 
-        self.download_signature = None
         self._redraw()
 
         if switched_selection and self.selected_biz:
@@ -2309,8 +2374,9 @@ class DesktopApp:
             self.table_signature = None
             self._render_rows()
 
-    def filtered_articles(self) -> list[dict[str, Any]]:
-        items = self.store.articles(self.selected_biz) if self.selected_biz else []
+    def filtered_articles(self, items: Optional[list[dict[str, Any]]] = None) -> list[dict[str, Any]]:
+        if items is None:
+            items = self.store.articles(self.selected_biz) if self.selected_biz else []
         query = self.search.get().strip().lower()
 
         def matches(item: dict[str, Any]) -> bool:
@@ -2457,7 +2523,7 @@ class DesktopApp:
             )
             widgets['indicator'].configure(fg_color=GREEN if active else BG)
 
-        items = self.filtered_articles()
+        items = self.filtered_articles(all_items)
         pages = max(1, (len(items) + self.page_size - 1) // self.page_size)
         self.page = min(self.page, pages)
         page_items = items[(self.page - 1) * self.page_size : self.page * self.page_size]
@@ -2848,7 +2914,7 @@ class DesktopApp:
     def _render_downloads(self) -> None:
         if self.view != 'downloads':
             return
-        items = [x for x in self.store.articles() if x.get('requested_formats')]
+        items = self.store.articles(downloads_only=True)
         counts = {state: sum(x['status'] == state for x in items) for state in STATUS}
         total = len(items)
         done = counts['done']
@@ -2877,161 +2943,186 @@ class DesktopApp:
             self.progress_pct_label.configure(text=f'{done} / {total}（{pct}%）')
             self.progress_bar.set(done / total)
 
-        signature = tuple((x['id'], x['title'], x['status'], x.get('error'), tuple(x.get('formats') or [])) for x in items)
-        if signature == self.download_signature:
+        visible = sorted(items, key=lambda item: item.get('updated', 0), reverse=True)[:120]
+        visible_ids = {item['id'] for item in visible}
+        for identity in self._download_rows.keys() - visible_ids:
+            self._remove_download_row(identity)
+
+        if not visible:
+            if self._empty_downloads is None:
+                empty = self._box(self.task_rows)
+                empty.pack(fill='both', expand=True, pady=52)
+                ctk.CTkLabel(
+                    empty,
+                    text='',
+                    image=self.icons.get('empty_doc', '#8FA395', 46),
+                    width=48,
+                    height=48,
+                    fg_color=WHITE,
+                    bg_color=WHITE,
+                ).pack(pady=(0, 12))
+                tk.Label(
+                    empty,
+                    text='还没有下载任务',
+                    font=self._tk_font(17, bold=True),
+                    fg=INK,
+                    bg=WHITE,
+                    bd=0,
+                    highlightthickness=0,
+                    padx=0,
+                    pady=0,
+                ).pack()
+                tk.Label(
+                    empty,
+                    text='从文章库选择文章，或在“链接下载”中粘贴链接。',
+                    font=self._tk_font(12),
+                    fg=MUTED,
+                    bg=WHITE,
+                    bd=0,
+                    highlightthickness=0,
+                    padx=0,
+                    pady=0,
+                ).pack(pady=(6, 0))
+                self._empty_downloads = empty
             return
-        self.download_signature = signature
+        if self._empty_downloads is not None:
+            self._empty_downloads.destroy()
+            self._empty_downloads = None
 
-        for bar in self._active_task_bars:
-            try:
-                bar.stop()
-            except (tk.TclError, RuntimeError):
-                pass
-        self._active_task_bars.clear()
+        rows = []
+        for item in visible:
+            identity = item['id']
+            signature = (
+                item['title'], item['status'], item.get('error'), format_article_stats(item.get('stats')),
+                tuple(item.get('formats') or []), tuple(item.get('requested_formats') or []),
+                bool(item.get('include_stats')), item.get('directory'),
+            )
+            existing = self._download_rows.get(identity)
+            if existing is None or existing[0] != signature:
+                if existing is not None:
+                    self._remove_download_row(identity)
+                row, bar = self._build_download_row(item)
+                self._download_rows[identity] = (signature, row, bar)
+                row.pack(fill='x')
+            rows.append(self._download_rows[identity][1])
+        packed_rows = self.task_rows.pack_slaves()
+        for index, row in enumerate(rows):
+            if packed_rows[index] != row:
+                row.pack_configure(before=packed_rows[index])
+                packed_rows.insert(index, packed_rows.pop(packed_rows.index(row, index + 1)))
 
-        for child in self.task_rows.winfo_children():
-            child.destroy()
+    def _remove_download_row(self, identity: str) -> None:
+        _, row, bar = self._download_rows.pop(identity)
+        if bar is not None:
+            bar.stop()
+        row.destroy()
 
-        if not items:
-            empty = self._box(self.task_rows)
-            empty.pack(fill='both', expand=True, pady=52)
-            ctk.CTkLabel(
-                empty,
-                text='',
-                image=self.icons.get('empty_doc', '#8FA395', 46),
-                width=48,
-                height=48,
-                fg_color=WHITE,
-                bg_color=WHITE,
-            ).pack(pady=(0, 12))
-            tk.Label(
-                empty,
-                text='还没有下载任务',
-                font=self._tk_font(17, bold=True),
-                fg=INK,
-                bg=WHITE,
-                bd=0,
-                highlightthickness=0,
-                padx=0,
-                pady=0,
-            ).pack()
-            tk.Label(
-                empty,
-                text='从文章库选择文章，或在“链接下载”中粘贴链接。',
-                font=self._tk_font(12),
-                fg=MUTED,
-                bg=WHITE,
-                bd=0,
-                highlightthickness=0,
-                padx=0,
-                pady=0,
-            ).pack(pady=(6, 0))
-            return
+    def _build_download_row(self, item: dict[str, Any]) -> tuple[tk.Frame, Optional[ctk.CTkProgressBar]]:
+        container = tk.Frame(self.task_rows, bg=WHITE, bd=0, highlightthickness=0)
+        status = item['status']
+        row_wrap = ctk.CTkFrame(container, fg_color=WHITE, bg_color=WHITE, corner_radius=0)
+        row_wrap.pack(fill='x', padx=14, pady=(8, 6))
 
-        for item in sorted(items, key=lambda x: x.get('updated', 0), reverse=True)[:120]:
-            status = item['status']
-            row_wrap = ctk.CTkFrame(self.task_rows, fg_color=WHITE, bg_color=WHITE, corner_radius=0)
-            row_wrap.pack(fill='x', padx=14, pady=(8, 6))
+        top_row = self._box(row_wrap)
+        top_row.pack(fill='x')
 
-            top_row = self._box(row_wrap)
-            top_row.pack(fill='x')
+        text_col = self._box(top_row)
+        text_col.pack(side='left', fill='x', expand=True, padx=(0, 12))
+        tk.Label(
+            text_col,
+            text=item['title'][:52] + ('…' if len(item['title']) > 52 else ''),
+            font=self._tk_font(13, bold=True),
+            fg=INK,
+            bg=WHITE,
+            anchor='w',
+            bd=0,
+            highlightthickness=0,
+            padx=0,
+            pady=0,
+        ).pack(anchor='w')
 
-            text_col = self._box(top_row)
-            text_col.pack(side='left', fill='x', expand=True, padx=(0, 12))
-            tk.Label(
-                text_col,
-                text=item['title'][:52] + ('…' if len(item['title']) > 52 else ''),
-                font=self._tk_font(13, bold=True),
-                fg=INK,
-                bg=WHITE,
-                anchor='w',
-                bd=0,
-                highlightthickness=0,
-                padx=0,
-                pady=0,
-            ).pack(anchor='w')
+        stats_summary = format_article_stats(item.get('stats'))
+        detail = item.get('error') or stats_summary or '等待导出到本地文章库'
+        self.label(
+            text_col,
+            detail,
+            size=11,
+            color=DANGER if status == 'failed' else MUTED,
+            anchor='w',
+            wraplength=560,
+            justify='left',
+        ).pack(anchor='w', pady=(3, 4))
 
-            stats_summary = format_article_stats(item.get('stats'))
-            detail = item.get('error') or stats_summary or '等待导出到本地文章库'
-            self.label(
-                text_col,
-                detail,
-                size=11,
-                color=DANGER if status == 'failed' else MUTED,
-                anchor='w',
-                wraplength=560,
-                justify='left',
-            ).pack(anchor='w', pady=(3, 4))
-
-            # 格式小徽标
-            fmt_list = item.get('formats') or item.get('requested_formats') or []
-            if fmt_list:
-                tags_row = self._box(text_col)
-                tags_row.pack(anchor='w', pady=(1, 2))
-                for fmt_name in fmt_list[:6]:
-                    short = FORMAT_SHORT_NAMES.get(fmt_name, fmt_name)
-                    ctk.CTkLabel(
-                        tags_row,
-                        text=short,
-                        font=(FONT, 10),
-                        text_color=MUTED,
-                        fg_color=SURFACE_SUBTLE,
-                        bg_color=WHITE,
-                        corner_radius=5,
-                        height=18,
-                        padx=6,
-                    ).pack(side='left', padx=(0, 5))
-
-            right_col = self._box(top_row)
-            right_col.pack(side='right')
-            if status == 'done':
-                s_color, s_bg = GREEN, GREEN_SOFT
-            elif status == 'downloading':
-                s_color, s_bg = GREEN, GREEN_SOFT
-            elif status == 'failed':
-                s_color, s_bg = DANGER, DANGER_SOFT
-            else:
-                s_color, s_bg = MUTED, SURFACE_SUBTLE
-
-            self.label(
-                right_col,
-                STATUS.get(status, status),
-                size=11,
-                color=s_color,
-                bold=(status in ('done', 'downloading')),
-                fg_color=s_bg,
-                bg_color=WHITE,
-                corner_radius=10,
-                width=68,
-                height=25,
-            ).pack(side='left', padx=(0, 10))
-
-            self.button(
-                right_col,
-                '打开' if status == 'done' else '重试',
-                lambda x=item: self.open_item(x)
-                if x['status'] == 'done'
-                else self.enqueue_items([x], x.get('requested_formats'), include_stats=bool(x.get('include_stats', False))),
-                width=62,
-                height=30,
-            ).pack(side='left')
-
-            # 正在下载项增加细进度条，提供明确反馈
-            if status == 'downloading':
-                bar = ctk.CTkProgressBar(
-                    row_wrap,
-                    height=4,
-                    corner_radius=2,
+        # 格式小徽标
+        fmt_list = item.get('formats') or item.get('requested_formats') or []
+        if fmt_list:
+            tags_row = self._box(text_col)
+            tags_row.pack(anchor='w', pady=(1, 2))
+            for fmt_name in fmt_list[:6]:
+                short = FORMAT_SHORT_NAMES.get(fmt_name, fmt_name)
+                ctk.CTkLabel(
+                    tags_row,
+                    text=short,
+                    font=(FONT, 10),
+                    text_color=MUTED,
                     fg_color=SURFACE_SUBTLE,
                     bg_color=WHITE,
-                    progress_color=GREEN,
-                    mode='indeterminate',
-                )
-                bar.pack(fill='x', pady=(6, 2))
-                bar.start()
-                self._active_task_bars.append(bar)
+                    corner_radius=5,
+                    height=18,
+                    padx=6,
+                ).pack(side='left', padx=(0, 5))
 
-            ctk.CTkFrame(self.task_rows, height=1, fg_color=LINE_SUBTLE, bg_color=WHITE, corner_radius=0).pack(fill='x', padx=14)
+        right_col = self._box(top_row)
+        right_col.pack(side='right')
+        if status == 'done':
+            s_color, s_bg = GREEN, GREEN_SOFT
+        elif status == 'downloading':
+            s_color, s_bg = GREEN, GREEN_SOFT
+        elif status == 'failed':
+            s_color, s_bg = DANGER, DANGER_SOFT
+        else:
+            s_color, s_bg = MUTED, SURFACE_SUBTLE
+
+        self.label(
+            right_col,
+            STATUS.get(status, status),
+            size=11,
+            color=s_color,
+            bold=(status in ('done', 'downloading')),
+            fg_color=s_bg,
+            bg_color=WHITE,
+            corner_radius=10,
+            width=68,
+            height=25,
+        ).pack(side='left', padx=(0, 10))
+
+        self.button(
+            right_col,
+            '打开' if status == 'done' else '重试',
+            lambda x=item: self.open_item(x)
+            if x['status'] == 'done'
+            else self.enqueue_items([x], x.get('requested_formats'), include_stats=bool(x.get('include_stats', False))),
+            width=62,
+            height=30,
+        ).pack(side='left')
+
+        bar = None
+        # 正在下载项增加细进度条，提供明确反馈
+        if status == 'downloading':
+            bar = ctk.CTkProgressBar(
+                row_wrap,
+                height=4,
+                corner_radius=2,
+                fg_color=SURFACE_SUBTLE,
+                bg_color=WHITE,
+                progress_color=GREEN,
+                mode='indeterminate',
+            )
+            bar.pack(fill='x', pady=(6, 2))
+            bar.start()
+
+        tk.Frame(container, height=1, bg=LINE_SUBTLE).pack(fill='x', padx=14)
+        return container, bar
 
     def toggle_queue(self) -> None:
         if self.exports.paused.is_set():

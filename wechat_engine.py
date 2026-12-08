@@ -86,6 +86,7 @@ class WechatEngine:
         self.traffic_at = 0
         self.article_at = 0
         self.close_event = threading.Event()
+        self.web_download_token = secrets.token_urlsafe(32)
         token_file = self.data / 'local-token'
         if token_file.exists():
             self.token = token_file.read_text(encoding='utf-8').strip()
@@ -94,7 +95,7 @@ class WechatEngine:
             token_file.write_text(self.token, encoding='utf-8')
             _chmod_private(token_file)
 
-    def call(self, endpoint, body=None, timeout=18):
+    def call(self, endpoint, body=None, timeout=18, headers=None):
         try:
             with self.api_lock:
                 response = self.session.request(
@@ -102,6 +103,7 @@ class WechatEngine:
                     f'http://127.0.0.1:{API_PORT}' + endpoint,
                     json=body,
                     timeout=timeout,
+                    headers=headers,
                 )
             response.raise_for_status()
             result = response.json()
@@ -151,6 +153,7 @@ class WechatEngine:
                 os.environ,
                 MP_ARCHIVE_DATA=str(self.data),
                 MP_ARCHIVE_PARENT=str(os.getpid()),
+                MP_ARCHIVE_WEB_DOWNLOAD_TOKEN=self.web_download_token,
                 MP_ARTICLE_DOWNLOADER_CONFIG_FILEPATH=str(self.config_path),
             )
             for key in ('HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy'):
@@ -454,6 +457,14 @@ class WechatEngine:
 
     def accounts(self):
         return (self.call('/api/mp/list?page_size=200') or {}).get('list') or []
+
+    def sync_web_downloads(self, statuses):
+        return self.call(
+            '/api/desktop/web-download/sync',
+            statuses,
+            timeout=3,
+            headers={'X-Desktop-Download-Token': self.web_download_token},
+        ) or []
 
     def scan(self, biz):
         return self.call('/api/desktop/scan?' + urlencode({'biz': biz}))
