@@ -59,15 +59,42 @@ class DesktopTests(unittest.TestCase):
 
     def test_selected_formats_export_real_body_and_skip_existing(self):
         work=self.make_queue()
+        self.store.merge('MzTest==', [{'url': URL, 'published': 1797069899}])
         item=self.store.articles()[0]
         self.assertEqual(work.enqueue([item],['TXT','Markdown','HTML']),(1,0))
         work.pending.join()
         result=self.store.articles()[0]
         self.assertEqual(result['status'],'done')
+        self.assertEqual(Path(result['directory']), self.root / 'output' / '测试号' / '2026-12-12 1804 完整文章')
+        self.assertEqual(Path(result['outputs']['TXT']).name, '完整文章.txt')
         self.assertEqual(set(result['outputs']),{'TXT','Markdown','HTML'})
         for path in result['outputs'].values():self.assertIn('正文最后一段',Path(path).read_text(encoding='utf-8'))
         self.assertIn('Content-Security-Policy',Path(result['outputs']['HTML']).read_text(encoding='utf-8'))
         self.assertEqual(work.enqueue([result],['TXT']),(0,1))
+
+    def test_link_download_uses_title_when_publish_time_is_unavailable(self):
+        work = self.make_queue(HTML + '<span id="publish_time">未知</span>')
+        items = self.store.add_urls(['https://mp.weixin.qq.com/s/no-publish-time'])
+        self.assertEqual(work.enqueue(items, ['TXT']), (1, 0))
+        work.pending.join()
+        self.assertTrue((self.root / 'output' / '完整文章' / '完整文章.txt').is_file())
+
+    def test_supplementing_formats_reuses_the_existing_title_directory(self):
+        work = self.make_queue(HTML + '<span id="publish_time">2026-12-12 18:04</span>')
+        items = self.store.add_urls([URL])
+        previous_dir = self.root / 'output' / '完整文章'
+        previous_dir.mkdir(parents=True)
+        original = previous_dir / '完整文章.txt'
+        original.write_text('已保存的正文', encoding='utf-8')
+        self.store.update(
+            items[0]['id'], directory=str(previous_dir), status='done',
+            outputs={'TXT': str(original)}, formats=['TXT'],
+        )
+        self.assertEqual(work.enqueue(self.store.add_urls([URL]), ['Markdown']), (1, 0))
+        work.pending.join()
+        self.assertEqual(list(previous_dir.parent.iterdir()), [previous_dir])
+        self.assertTrue((previous_dir / '完整文章.md').is_file())
+        self.assertEqual(original.read_text(encoding='utf-8'), '已保存的正文')
 
     def test_image_only_txt_failure_preserves_previous_file(self):
         work=self.make_queue('<div id="js_content"><img src="https://mmbiz.qpic.cn/a/0"></div>')
@@ -84,6 +111,74 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(work.enqueue([item,item],['TXT']),(1,1))
         self.assertEqual(work.enqueue([item],['TXT']),(0,1))
         work.paused.clear();work.pending.join()
+
+    def test_batch_enqueue_writes_once_and_can_retry_after_a_failed_write(self):
+        from desktop_core import atomic_json
+
+        work = self.make_queue()
+        work.paused.set()
+        items = self.store.add_urls([
+            'https://mp.weixin.qq.com/s/batch-one',
+            'https://mp.weixin.qq.com/s/batch-two',
+        ])
+        with patch('desktop_core.atomic_json', side_effect=OSError('write failed')):
+            with self.assertRaises(OSError):
+                work.enqueue(items, ['TXT'])
+        self.assertFalse(work.busy)
+        self.assertEqual(self.store.active_download_count(), 0)
+        self.assertTrue(work.pending.empty())
+
+        with patch('desktop_core.atomic_json', wraps=atomic_json) as write:
+            self.assertEqual(work.enqueue([*items, items[0]], ['TXT']), (2, 1))
+            write.assert_called_once()
+        self.assertEqual(self.store.active_download_count(), 2)
+
+    def test_desktop_link_download_submits_on_a_worker(self):
+        from desktop_ui import DesktopApp
+
+        app = DesktopApp.__new__(DesktopApp)
+        app.store = self.store
+        app.exports = self.make_queue()
+        app.exports.paused.set()
+        app.view = 'links'
+        app.closing = False
+        app._operation_count = 0
+        app.link_text = MagicMock()
+        app.link_text.get.return_value = URL
+        app.connect_btn = MagicMock()
+        app.toast = MagicMock()
+        app.log = MagicMock()
+        app.show_view = MagicMock()
+        app.formats = MagicMock(return_value=['TXT'])
+        app.include_stats_var = MagicMock()
+        app.include_stats_var.get.return_value = False
+        app._update_downloads_badge = MagicMock()
+        app._operation_finished = MagicMock()
+        callbacks = queue.Queue()
+        app.post = callbacks.put
+        started = threading.Event()
+        release = threading.Event()
+        original_add_urls = self.store.add_urls
+
+        def add_urls(urls):
+            self.assertIsNot(threading.current_thread(), threading.main_thread())
+            started.set()
+            if not release.wait(3):
+                raise AssertionError('等待界面返回超时')
+            return original_add_urls(urls)
+
+        with patch.object(self.store, 'add_urls', side_effect=add_urls):
+            try:
+                app.download_links()
+                self.assertTrue(started.wait(2))
+                self.assertTrue(callbacks.empty())
+                app.show_view.assert_not_called()
+            finally:
+                release.set()
+            callbacks.get(timeout=3)()
+            callbacks.get(timeout=3)()
+        app.show_view.assert_called_once_with('downloads')
+        self.assertEqual(self.store.active_download_count(), 1)
 
     def test_markdown_keeps_structure_and_local_image(self):
         value=markdown_document({'title':'标题'},'<p><strong>加粗</strong>段落</p><p>结尾<img src="images/001.png"></p>')
@@ -106,7 +201,7 @@ class DesktopTests(unittest.TestCase):
         Path(json.loads(manifest.read_text(encoding='utf-8'))[0]).unlink()
         self.assertFalse(self.store.complete(item,['图片']))
 
-    def test_article_stats_and_comments_md_excel_export_in_title_folder(self):
+    def test_article_stats_and_comments_md_excel_export_in_dated_folder(self):
         from openpyxl import load_workbook
 
         html = (
@@ -158,8 +253,7 @@ class DesktopTests(unittest.TestCase):
         result = next(x for x in self.store.articles() if x['id'] == link_items[0]['id'])
         self.assertEqual(result['status'], 'done')
         folder = Path(result['directory'])
-        # 链接单篇下载直接在保存目录下以文章标题建文件夹，不套公众号名目录，且不生成 .article.json
-        self.assertEqual(folder.name, '深度好文')
+        self.assertEqual(folder.name, '2026-11-25 深度好文')
         self.assertEqual(folder.parent.resolve(), (self.root / 'output').resolve())
         self.assertFalse((folder / '.article.json').exists())
         self.assertTrue((folder / '封面.jpg').is_file())
@@ -223,7 +317,11 @@ class DesktopTests(unittest.TestCase):
         callbacks = queue.Queue()
         app.post = callbacks.put
 
-        with patch.object(client, 'fetch_article', return_value=HTML + '<script>var comment_id = "888888";</script>'):
+        source = HTML + (
+            '<span id="publish_time">2026年12月12日</span>'
+            '<script>var comment_id = "888888"; var ct = "1797069899000";</script>'
+        )
+        with patch.object(client, 'fetch_article', return_value=source):
             request = {'id': 'first', 'url': URL}
             work.paused.set()
             resume_submission = threading.Event()
@@ -255,6 +353,7 @@ class DesktopTests(unittest.TestCase):
             self.assertEqual(app._web_download_statuses, {'first': 'done'})
             result = self.store.articles()[0]
             self.assertEqual(set(result['outputs']), {'Markdown', '留言Excel'})
+            self.assertEqual(Path(result['directory']), self.root / 'web-output' / '2026-12-12 1804 完整文章')
             self.assertIn('阅读 123 · 点赞 8 · 在看 2', Path(result['outputs']['Markdown']).read_text())
             workbook = load_workbook(result['outputs']['留言Excel'])
             self.addCleanup(workbook.close)

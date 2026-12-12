@@ -233,6 +233,7 @@ class DesktopApp:
         self._hovered_article_id: Optional[str] = None
         self._article_row_widgets: dict[str, dict[str, Any]] = {}
         self._download_rows: dict[str, tuple[tuple[Any, ...], tk.Frame, Optional[ctk.CTkProgressBar]]] = {}
+        self._download_rows_after: Optional[str] = None
         self._empty_downloads: Optional[ctk.CTkFrame] = None
         self.account_batch_mode = False
         self.batch_account_bizs: set[str] = set()
@@ -2377,14 +2378,16 @@ class DesktopApp:
     def filtered_articles(self, items: Optional[list[dict[str, Any]]] = None) -> list[dict[str, Any]]:
         if items is None:
             items = self.store.articles(self.selected_biz) if self.selected_biz else []
-        query = self.search.get().strip().lower()
+        return self._filter_articles(items, self.search.get().strip().lower(), self.status_filter)
 
+    @staticmethod
+    def _filter_articles(items: list[dict[str, Any]], query: str, status_filter: str) -> list[dict[str, Any]]:
         def matches(item: dict[str, Any]) -> bool:
             status = item.get('status', 'pending')
             status_ok = (
-                self.status_filter == 'all'
-                or status == self.status_filter
-                or (self.status_filter == 'pending' and status in ('pending', 'paused', 'missing'))
+                status_filter == 'all'
+                or status == status_filter
+                or (status_filter == 'pending' and status in ('pending', 'paused', 'missing'))
             )
             return status_ok and (not query or query in item['title'].lower())
 
@@ -2852,34 +2855,54 @@ class DesktopApp:
         return selected
 
     def download_articles(self, all_items: bool = False) -> None:
-        items = (
-            self.filtered_articles()
-            if all_items
-            else [x for x in self.store.articles(self.selected_biz) if x['id'] in self.selected_ids]
-        )
-        self.enqueue_items(items)
+        biz = self.selected_biz
+        selected_ids = set(self.selected_ids)
+        query, status = self.search.get().strip().lower(), self.status_filter
+
+        def load_items() -> list[dict[str, Any]]:
+            items = self.store.articles(biz) if biz else []
+            if all_items:
+                return self._filter_articles(items, query, status)
+            return [item for item in items if item['id'] in selected_ids]
+
+        self.enqueue_items(load_items)
 
     def enqueue_items(
         self,
-        items: list[dict[str, Any]],
+        load_items: Callable[[], list[dict[str, Any]]],
         formats: Optional[list[str]] = None,
         include_stats: Optional[bool] = None,
     ) -> None:
-        if not items:
-            self.toast.show('请先选择要下载的文章', kind='info')
+        if self.closing:
             return
+        use_formats = formats or self.formats()
         use_stats = bool(self.include_stats_var.get()) if include_stats is None else bool(include_stats)
-        try:
-            added, skipped = self.exports.enqueue(items, formats or self.formats(), include_stats=use_stats)
+        output = self.exports.output_dir
+        source_view = self.view
+
+        def submit() -> Optional[tuple[int, int]]:
+            items = load_items()
+            if not items:
+                return None
+            return self.exports.enqueue(items, use_formats, include_stats=use_stats, output_dir=output)
+
+        def on_done(result: Optional[tuple[int, int]]) -> None:
+            if self.closing:
+                return
+            if result is None:
+                self.toast.show('请先选择要下载的文章', kind='info')
+                return
+            added, skipped = result
             self.log(f'已加入 {added} 篇，跳过已保存或正在处理的 {skipped} 篇。')
             self.toast.show(
                 f'已加入 {added} 篇到下载中心' + (f'（跳过 {skipped} 篇）' if skipped else ''),
                 kind='success' if added else 'info',
             )
             self._update_downloads_badge()
-            self.show_view('downloads')
-        except DownloadError as exc:
-            messagebox.showerror('无法开始下载', str(exc), parent=self.root)
+            if self.view == source_view:
+                self.show_view('downloads')
+
+        self.run(submit, on_done)
 
     def download_links(self, images_only: bool = False) -> None:
         raw = self.link_text.get('1.0', 'end')
@@ -2890,14 +2913,11 @@ class DesktopApp:
         if not urls:
             self.toast.show('请先粘贴有效的微信公众号文章链接', kind='info')
             return
-        try:
-            self.enqueue_items(
-                self.store.add_urls(list(dict.fromkeys(urls))),
-                ['图片'] if images_only else None,
-                include_stats=False if images_only else None,
-            )
-        except DownloadError as exc:
-            messagebox.showerror('链接不受支持', str(exc), parent=self.root)
+        self.enqueue_items(
+            lambda: self.store.add_urls(list(dict.fromkeys(urls))),
+            ['图片'] if images_only else None,
+            include_stats=False if images_only else None,
+        )
 
     def paste_links(self) -> None:
         try:
@@ -2914,6 +2934,9 @@ class DesktopApp:
     def _render_downloads(self) -> None:
         if self.view != 'downloads':
             return
+        if self._download_rows_after is not None:
+            self.root.after_cancel(self._download_rows_after)
+            self._download_rows_after = None
         items = self.store.articles(downloads_only=True)
         counts = {state: sum(x['status'] == state for x in items) for state in STATUS}
         total = len(items)
@@ -2988,8 +3011,15 @@ class DesktopApp:
         if self._empty_downloads is not None:
             self._empty_downloads.destroy()
             self._empty_downloads = None
+        self._render_download_rows(visible)
 
+    def _render_download_rows(self, visible: list[dict[str, Any]]) -> None:
+        self._download_rows_after = None
+        if self.view != 'downloads' or self.closing:
+            return
         rows = []
+        remaining = 16
+        deferred = False
         for item in visible:
             identity = item['id']
             signature = (
@@ -2998,18 +3028,29 @@ class DesktopApp:
                 bool(item.get('include_stats')), item.get('directory'),
             )
             existing = self._download_rows.get(identity)
-            if existing is None or existing[0] != signature:
+            if existing is not None and existing[0] == signature:
+                rows.append(existing[1])
+                continue
+            if remaining == 0:
+                deferred = True
                 if existing is not None:
-                    self._remove_download_row(identity)
-                row, bar = self._build_download_row(item)
-                self._download_rows[identity] = (signature, row, bar)
-                row.pack(fill='x')
-            rows.append(self._download_rows[identity][1])
+                    rows.append(existing[1])
+                continue
+            if existing is not None:
+                self._remove_download_row(identity)
+            row, bar = self._build_download_row(item)
+            self._download_rows[identity] = (signature, row, bar)
+            row.pack(fill='x')
+            rows.append(row)
+            remaining -= 1
         packed_rows = self.task_rows.pack_slaves()
         for index, row in enumerate(rows):
             if packed_rows[index] != row:
                 row.pack_configure(before=packed_rows[index])
                 packed_rows.insert(index, packed_rows.pop(packed_rows.index(row, index + 1)))
+        if deferred:
+            # 大批任务首次出现时，分次建行，让 Tk 有机会处理点击和滚动。
+            self._download_rows_after = self.root.after(12, lambda: self._render_download_rows(visible))
 
     def _remove_download_row(self, identity: str) -> None:
         _, row, bar = self._download_rows.pop(identity)
@@ -3101,7 +3142,7 @@ class DesktopApp:
             '打开' if status == 'done' else '重试',
             lambda x=item: self.open_item(x)
             if x['status'] == 'done'
-            else self.enqueue_items([x], x.get('requested_formats'), include_stats=bool(x.get('include_stats', False))),
+            else self.enqueue_items(lambda: [x], x.get('requested_formats'), include_stats=bool(x.get('include_stats', False))),
             width=62,
             height=30,
         ).pack(side='left')
@@ -3138,25 +3179,40 @@ class DesktopApp:
         self._render_downloads()
 
     def retry_failed(self) -> None:
-        items = [x for x in self.store.articles() if x['status'] in ('failed', 'paused', 'missing') and x.get('requested_formats')]
-        if not items:
-            self.toast.show('当前没有失败或未完成的任务', kind='info')
+        if self.closing:
             return
-        try:
+        output = self.exports.output_dir
+
+        def submit() -> Optional[int]:
+            items = [
+                item for item in self.store.articles(downloads_only=True)
+                if item['status'] in ('failed', 'paused', 'missing')
+            ]
+            if not items:
+                return None
             total = 0
             for item in items:
                 total += self.exports.enqueue(
                     [item],
                     item['requested_formats'],
                     include_stats=bool(item.get('include_stats', False)),
+                    output_dir=output,
                 )[0]
+            return total
+
+        def on_done(total: Optional[int]) -> None:
+            if self.closing:
+                return
+            if total is None:
+                self.toast.show('当前没有失败或未完成的任务', kind='info')
+                return
             self.exports.paused.clear()
             self.pause_download_btn.configure(text=' 暂停队列', image=self.icons.get('pause', INK, 13))
             self.log(f'已继续 {total} 篇文章。')
             self.toast.show(f'已重试 {total} 篇未完成任务', kind='success')
             self._update_downloads_badge()
-        except DownloadError as exc:
-            messagebox.showerror('无法重试', str(exc), parent=self.root)
+
+        self.run(submit, on_done)
 
     def toggle_connection(self) -> None:
         if self.operation_busy:

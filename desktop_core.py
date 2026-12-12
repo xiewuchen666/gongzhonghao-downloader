@@ -15,7 +15,10 @@ from urllib.parse import parse_qs, urlparse
 
 from bs4 import BeautifulSoup, NavigableString
 from account_history import SHANGHAI_TZ, public_url
-from downloader import ArticleExporter, DownloadError, WechatDownloader, format_article_stats, format_publish_time, sanitize_filename
+from downloader import (
+    ArticleExporter, DownloadError, WechatDownloader, article_directory_name,
+    format_article_stats, format_publish_time, sanitize_filename,
+)
 
 FORMATS = ('TXT', 'Markdown', 'HTML', 'PDF')
 COMMENT_FORMATS = ('留言MD', '留言Excel')
@@ -240,14 +243,25 @@ class LibraryStore:
         return None
 
     def update(self, identity, **fields):
+        return bool(self.update_many([identity], **fields))
+
+    def update_many(self, identities, **fields):
+        if not identities:
+            return []
         with self._write_lock:
             with self.lock:
-                entry = self.data['articles'].get(identity)
-                if entry is None:
-                    return False
-                self.data['articles'][identity] = {**entry, **fields, 'updated': time.time()}
-            self.save()
-            return True
+                articles = self.data['articles']
+                previous = {identity: articles[identity] for identity in identities if identity in articles}
+                for identity, entry in previous.items():
+                    articles[identity] = {**entry, **fields, 'updated': time.time()}
+            if previous:
+                try:
+                    self.save()
+                except Exception:
+                    with self.lock:
+                        articles.update(previous)
+                    raise
+            return list(previous)
 
 
 def markdown_document(article, content):
@@ -433,19 +447,18 @@ def write_comments_excel(target: Path, article: dict, comments_data: dict):
         temp.unlink(missing_ok=True)
 
 
-def _resolve_article_directory(output: Path, account: str | None, title: str, item_id: str, previous_dir: str | None = None, store: LibraryStore | None = None) -> Path:
-    """以文章标题创建独立文件夹；account 为空时（链接单篇下载）直接位于保存目录下。"""
+def _resolve_article_directory(output: Path, account: str | None, name: str, item_id: str, previous_dir: str | None = None, store: LibraryStore | None = None) -> Path:
+    """创建独立文章文件夹，链接下载直接位于保存目录下。"""
     parent_dir = output / sanitize_filename(account) if account else output
     if previous_dir:
         prev = Path(previous_dir)
         if prev.is_dir() and prev.parent.resolve() == parent_dir.resolve():
             return prev
-    clean_title = sanitize_filename(title)
-    candidate = parent_dir / clean_title
+    candidate = parent_dir / name
     if candidate.exists():
         owner = store.directory_owner(candidate) if store else None
         if owner is not None and owner != item_id:
-            candidate = parent_dir / f'{clean_title}-{item_id[:8]}'
+            candidate = parent_dir / f'{name}-{item_id[:8]}'
     candidate.mkdir(parents=True, exist_ok=True)
     return candidate
 
@@ -467,31 +480,28 @@ class DownloadQueue:
         if not formats:
             raise DownloadError('请至少选择一种保存格式。')
         output = self.output_dir if output_dir is None else Path(output_dir)
-        added = skipped = 0
+        include_stats = bool(include_stats)
+        candidates = {}
+        skipped = 0
         with self.lock:
             if self.stopped.is_set():
                 raise DownloadError('下载队列正在关闭。')
             for item in items:
-                if item['id'] in self.active_ids or self.store.complete(
+                identity = item['id']
+                if identity in self.active_ids or identity in candidates or self.store.complete(
                     item, formats, include_stats=include_stats, output_dir=output
                 ):
                     skipped += 1
                     continue
-                queued = self.store.update(
-                    item['id'],
-                    status='queued',
-                    error='',
-                    requested_formats=formats,
-                    include_stats=bool(include_stats),
-                )
-                if not queued:
-                    skipped += 1
-                    continue
-                self.active_ids.add(item['id'])
-                self.pending.put((dict(item), formats, output, bool(include_stats), on_complete))
-                added += 1
+                candidates[identity] = dict(item)
+            queued = self.store.update_many(
+                candidates, status='queued', error='', requested_formats=formats, include_stats=include_stats,
+            )
+            for identity in queued:
+                self.active_ids.add(identity)
+                self.pending.put((candidates[identity], formats, output, include_stats, on_complete))
         self.notify()
-        return added, skipped
+        return len(queued), skipped + len(candidates) - len(queued)
 
     def _work(self):
         while not self.stopped.is_set():
@@ -587,7 +597,10 @@ class DownloadQueue:
                 (a['name'] for a in self.store.accounts() if a['biz'] == real_biz),
                 article.get('account_name') or '链接下载',
             )
-            directory = _resolve_article_directory(output, account, article['title'], item['id'], item.get('directory'), store=self.store)
+            directory_name = article_directory_name(article['title'], article.get('publish_time'), item.get('published'))
+            directory = _resolve_article_directory(
+                output, account, directory_name, item['id'], item.get('directory'), store=self.store,
+            )
             prev_outputs = dict(item.get('outputs') or {})
             dir_resolved = directory.resolve()
             outputs = {
@@ -682,6 +695,5 @@ class DownloadQueue:
         if self.thread.is_alive():
             raise DownloadError('当前文章仍在收尾，请稍候再退出。')
         with self.lock:
-            for identity in self.active_ids:
-                self.store.update(identity, status='paused')
+            self.store.update_many(self.active_ids, status='paused')
             self.active_ids.clear()

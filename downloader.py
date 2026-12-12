@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import parse_qs, urljoin, urlparse, urlunparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -124,30 +124,67 @@ def format_article_stats(stats: dict | None) -> str:
     return " · ".join(parts)
 
 
-def format_publish_time(raw) -> str:
-    """将时间戳或日期字符串统一格式化为中文样式（如 2025年11月21日 07:20）。"""
-    text = str(raw or "").strip()
+def _parse_publish_time(raw) -> date | datetime | None:
+    text = " ".join(str(raw or "").split())
     if not text:
-        return ""
+        return None
     if text.isdigit():
         try:
             ts = int(text)
             if ts > 10_000_000_000:
                 ts //= 1000
-            if ts > 0:
-                return datetime.fromtimestamp(ts, _SHANGHAI_TZ).strftime("%Y年%m月%d日 %H:%M")
-        except (ValueError, OSError):
-            return text
-    for fmt, out_fmt in (
-        ("%Y-%m-%d %H:%M:%S", "%Y年%m月%d日 %H:%M"),
-        ("%Y-%m-%d %H:%M", "%Y年%m月%d日 %H:%M"),
-        ("%Y-%m-%d", "%Y年%m月%d日"),
-    ):
+            return datetime.fromtimestamp(ts, _SHANGHAI_TZ) if ts > 0 else None
+        except (ValueError, OverflowError, OSError):
+            return None
+    text = text.replace("年", "-").replace("月", "-").replace("日", "")
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
         try:
-            return datetime.strptime(text, fmt).strftime(out_fmt)
+            return datetime.strptime(text, fmt)
         except ValueError:
             continue
-    return text
+    try:
+        return datetime.strptime(text, "%Y-%m-%d").date()
+    except ValueError:
+        return None
+
+
+def format_publish_time(raw) -> str:
+    """将时间戳或日期字符串统一格式化为中文样式（如 2025年11月21日 07:20）。"""
+    text = str(raw or "").strip()
+    if "年" in text:
+        return text
+    published = _parse_publish_time(text)
+    if isinstance(published, datetime):
+        return published.strftime("%Y年%m月%d日 %H:%M")
+    return published.strftime("%Y年%m月%d日") if published else text
+
+
+def article_directory_name(title: str, publish_time, history_time=None) -> str:
+    """按北京时间命名，日期信息保留到可确认的精度。"""
+    published = _parse_publish_time(publish_time)
+    if not isinstance(published, datetime):
+        from_history = _parse_publish_time(history_time)
+        if published is None or (isinstance(from_history, datetime) and from_history.date() == published):
+            published = from_history
+    if published is None:
+        return sanitize_filename(title)
+    fmt = "%Y-%m-%d %H%M" if isinstance(published, datetime) else "%Y-%m-%d"
+    return sanitize_filename(f"{published.strftime(fmt)} {title}")
+
+
+def _publish_time_candidates(visible_time, data, html_text):
+    yield visible_time
+    for key in ("create_time", "publish_time", "format_time", "create_timestamp"):
+        yield data.get(key)
+    for pattern in (
+        r"""\bcreate_time\s*:\s*['"](\d{4}-\d{2}-\d{2}(?:\s+\d{2}:\d{2}(?::\d{2})?)?)['"]""",
+        r"""\bct\s*=\s*['"]?(\d{9,13})\b""",
+        r"""\bcreate_timestamp\s*:\s*['"]?(\d{9,13})\b""",
+        r"""\bcreate_time\s*:\s*['"]?(\d{9,13})\b""",
+    ):
+        match = re.search(pattern, html_text)
+        if match:
+            yield match.group(1)
 
 
 _KNOWN_IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".svg", ".ico", ".avif"}
@@ -359,22 +396,14 @@ class WechatDownloader:
 
         publish_time = ""
         publish_node = soup.select_one("#publish_time") or soup.select_one(".rich_media_meta.rich_media_meta_text")
-        if publish_node:
-            publish_time = publish_node.get_text(" ", strip=True)
-        if not publish_time:
-            publish_time = data.get("create_time") or data.get("publish_time") or data.get("format_time") or ""
-            publish_time = str(publish_time)
-        if not publish_time:
-            for pattern in (
-                r"""create_time\s*:\s*['"](\d{4}-\d{2}-\d{2}(?:\s+\d{2}:\d{2}(?::\d{2})?)?)['"]""",
-                r"""\bct\s*=\s*['"](\d{9,10})['"]""",
-                r"""create_timestamp\s*:\s*['"]?(\d{9,10})['"]?""",
-                r"""create_time\s*:\s*['"](\d{9,10})['"]""",
-            ):
-                m = re.search(pattern, html_text)
-                if m:
-                    publish_time = m.group(1)
-                    break
+        visible_time = publish_node.get_text(" ", strip=True) if publish_node else ""
+        for candidate in _publish_time_candidates(visible_time, data, html_text):
+            parsed = _parse_publish_time(candidate)
+            if isinstance(parsed, datetime):
+                publish_time = str(candidate)
+                break
+            if parsed and not publish_time:
+                publish_time = str(candidate)
 
         styles = []
         for style_tag in soup.find_all("style"):
