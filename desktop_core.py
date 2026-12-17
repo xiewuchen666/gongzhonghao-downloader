@@ -17,7 +17,7 @@ from bs4 import BeautifulSoup, NavigableString
 from account_history import SHANGHAI_TZ, public_url
 from downloader import (
     ArticleExporter, DownloadError, WechatDownloader, article_directory_name,
-    format_article_stats, format_publish_time, sanitize_filename,
+    content_kind_from_show_type, format_article_stats, format_publish_time, sanitize_filename,
 )
 
 FORMATS = ('TXT', 'Markdown', 'HTML', 'PDF')
@@ -155,6 +155,9 @@ class LibraryStore:
                         published=published,
                         status=old.get('status', 'pending'),
                     )
+                    content_kind = content_kind_from_show_type(source.get('item_show_type'))
+                    if content_kind:
+                        entry['content_kind'] = content_kind
                     if entry != old:
                         self.data['articles'][identity] = entry
                         changed = True
@@ -475,6 +478,35 @@ class DownloadQueue:
         self.thread = threading.Thread(target=self._work, daemon=True, name='article-exports')
         self.thread.start()
 
+    def filter_by_content_kind(self, items, content_kind):
+        """Use saved types and check only entries whose type was never recorded."""
+        unknown = [item for item in items if not item.get('content_kind')]
+        identified = {}
+        by_kind = {'article': [], 'picture': []}
+        if unknown:
+            client = self.client_factory()
+            try:
+                for item in unknown:
+                    if self.stopped.is_set():
+                        break
+                    try:
+                        article, _ = self._load_article(client, item)
+                    except (DownloadError, OSError):
+                        continue
+                    kind = article.get('content_kind')
+                    if kind:
+                        identified[item['id']] = kind
+                        by_kind[kind].append(item['id'])
+                for kind, identities in by_kind.items():
+                    self.store.update_many(identities, content_kind=kind)
+            finally:
+                client.session.close()
+        matches = [
+            dict(item, content_kind=content_kind) for item in items
+            if (item.get('content_kind') or identified.get(item['id'])) == content_kind
+        ]
+        return matches, len(unknown) - len(identified)
+
     def enqueue(self, items, formats, include_stats=False, *, on_complete=None, output_dir=None):
         formats = [fmt for fmt in ALL_FORMATS if fmt in formats]
         if not formats:
@@ -542,17 +574,20 @@ class DownloadQueue:
                 self.notify()
             self.stopped.wait(1)
 
+    def _load_article(self, client, item):
+        url = item['url']
+        biz = item.get('biz') or ''
+        if biz == 'links':
+            biz = (parse_qs(urlparse(url).query).get('__biz') or [''])[0]
+        if self.engine and biz:
+            url = self.engine.authenticate(client, biz, url)
+        return client.parse_article(item['url'], client.fetch_article(url)), biz
+
     def export(self, item, formats, output, include_stats=False):
         client = self.client_factory()
         exporter = ArticleExporter(log=lambda message: None)
         try:
-            url = item['url']
-            raw_biz = item.get('biz') or ''
-            if raw_biz == 'links':
-                raw_biz = (parse_qs(urlparse(url).query).get('__biz') or [''])[0]
-            if self.engine and raw_biz:
-                url = self.engine.authenticate(client, raw_biz, url)
-            article = client.parse_article(item['url'], client.fetch_article(url))
+            article, raw_biz = self._load_article(client, item)
             if not article.get('publish_time') and item.get('published'):
                 article['publish_time'] = format_publish_time(item['published'])
             if article.get('title') and item.get('title') != article['title']:
@@ -670,6 +705,8 @@ class DownloadQueue:
                 'formats': sorted(outputs),
                 'directory': str(directory),
             }
+            if article.get('content_kind') and not item.get('content_kind'):
+                changes['content_kind'] = article['content_kind']
             if stats is not None:
                 changes['stats'] = stats
             if comments_data is not None:

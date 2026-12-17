@@ -132,10 +132,11 @@ func parseMsgListPage(r *officialaccount.OfficialMsgListResp) (archive.Page, err
 		return archive.Page{}, fmt.Errorf("微信返回的文章列表为空，但本页仍应有文章")
 	}
 	type item struct {
-		Title  string            `json:"title"`
-		URL    string            `json:"content_url"`
-		Digest string            `json:"digest"`
-		Multi  []json.RawMessage `json:"multi_app_msg_item_list"`
+		Title        string            `json:"title"`
+		URL          string            `json:"content_url"`
+		Digest       string            `json:"digest"`
+		Multi        []json.RawMessage `json:"multi_app_msg_item_list"`
+		ItemShowType json.RawMessage   `json:"item_show_type"`
 	}
 	var raw struct {
 		List []struct {
@@ -164,7 +165,18 @@ func parseMsgListPage(r *officialaccount.OfficialMsgListResp) (archive.Page, err
 			if u == "" || a.Title == "" {
 				continue
 			}
-			p.Articles = append(p.Articles, archive.Article{ID: archive.ID(u), Title: a.Title, URL: u, Digest: a.Digest, Published: msg.Info.Time})
+			var showType *int
+			if value, err := strconv.Atoi(strings.Trim(string(a.ItemShowType), `"`)); err == nil {
+				showType = &value
+			}
+			p.Articles = append(p.Articles, archive.Article{
+				ID:           archive.ID(u),
+				Title:        a.Title,
+				URL:          u,
+				Digest:       a.Digest,
+				Published:    msg.Info.Time,
+				ItemShowType: showType,
+			})
 		}
 	}
 	return p, nil
@@ -215,10 +227,11 @@ func parseAuthorHistory(history *officialaccount.ArticleHistoryResponse) (archiv
 			continue
 		}
 		page.Articles = append(page.Articles, archive.Article{
-			ID:        archive.ID(u),
-			Title:     article.Title,
-			URL:       u,
-			Published: article.PublishTime,
+			ID:           archive.ID(u),
+			Title:        article.Title,
+			URL:          u,
+			Published:    article.PublishTime,
+			ItemShowType: article.ItemShowType,
 		})
 	}
 	return page, nil

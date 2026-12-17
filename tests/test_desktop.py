@@ -133,6 +133,74 @@ class DesktopTests(unittest.TestCase):
             write.assert_called_once()
         self.assertEqual(self.store.active_download_count(), 2)
 
+    def test_content_filter_reuses_scan_types_and_caches_legacy_page_types(self):
+        legacy_picture = 'https://mp.weixin.qq.com/s/legacy-picture'
+        unavailable = 'https://mp.weixin.qq.com/s/unavailable'
+        listed_picture = 'https://mp.weixin.qq.com/s/listed-picture'
+        self.store.merge('MzTest==', [
+            {'url': legacy_picture},
+            {'url': unavailable},
+            {'url': listed_picture, 'item_show_type': 8},
+        ])
+        self.store.merge('MzTest==', [{'url': listed_picture}])
+        picture_page = HTML + "<script>window.cgiDataNew = {item_show_type: 0, real_item_show_type: '8' * 1};</script>"
+        work = self.make_queue()
+        client = work.client_factory()
+
+        def fetch(url):
+            if url == unavailable:
+                raise DownloadError('微信返回了验证页')
+            return picture_page if url == legacy_picture else HTML
+
+        with patch.object(client, 'fetch_article', side_effect=fetch) as fetch_article:
+            pictures, unknown = work.filter_by_content_kind(self.store.articles(), 'picture')
+            self.assertCountEqual([item['url'] for item in pictures], [legacy_picture, listed_picture])
+            self.assertEqual(unknown, 1)
+            self.assertEqual(len(fetch_article.call_args_list), 3)
+            fetch_article.assert_any_call(legacy_picture)
+
+            articles, unknown = work.filter_by_content_kind(LibraryStore(self.store.path).articles(), 'article')
+            self.assertEqual([item['title'] for item in articles], ['测试文章'])
+            self.assertEqual(unknown, 1)
+            self.assertEqual(len(fetch_article.call_args_list), 4)
+            self.assertEqual(fetch_article.call_args.args, (unavailable,))
+        self.assertTrue(all(item['status'] == 'pending' for item in self.store.articles()))
+
+    def test_library_download_options_use_checked_items_or_full_filter(self):
+        from desktop_ui import DesktopApp, LIBRARY_DOWNLOAD_OPTIONS
+
+        self.store.merge('MzTest==', [
+            {'url': 'https://mp.weixin.qq.com/s/another', 'title': '测试贴图', 'item_show_type': 8},
+            {'url': 'https://mp.weixin.qq.com/s/unmatched', 'title': '范围外文章'},
+        ])
+        app = DesktopApp.__new__(DesktopApp)
+        app.store = self.store
+        app.selected_biz = 'MzTest=='
+        app.selected_ids = set()
+        app.search = MagicMock()
+        app.search.get.return_value = '测试'
+        app.status_filter = 'pending'
+        app.closing = False
+        app.download_preparing = False
+        app.download_btn = MagicMock()
+        app.enqueue_items = MagicMock()
+        checked = next(item for item in self.store.articles() if item['title'] == '范围外文章')
+        self.store.update(checked['id'], status='failed')
+
+        for option, kind in LIBRARY_DOWNLOAD_OPTIONS.items():
+            with self.subTest(option=option):
+                app.selected_ids.clear()
+                app.download_articles(option)
+                args, kwargs = app.enqueue_items.call_args
+                self.assertEqual(kwargs, {'content_kind': kind})
+                self.assertCountEqual([item['title'] for item in args[0]()], ['测试文章', '测试贴图'])
+
+                app.selected_ids.add(checked['id'])
+                app.download_articles(option)
+                args, kwargs = app.enqueue_items.call_args
+                self.assertEqual(kwargs, {'content_kind': kind})
+                self.assertEqual([item['id'] for item in args[0]()], [checked['id']])
+
     def test_desktop_link_download_submits_on_a_worker(self):
         from desktop_ui import DesktopApp
 
@@ -691,6 +759,8 @@ class BatchAccountUITests(unittest.TestCase):
                 self.assertFalse(app.account_batch_mode)
                 self.assertEqual(app.account_batch_bar.winfo_manager(), '')
                 self.assertEqual(app.account_manage_btn.cget('text'), '管理')
+                self.assertEqual(app.download_btn.cget('values'), ['下载文章', '下载贴图', '下载全部'])
+                self.assertEqual(app.download_btn.get(), '下载')
 
                 # 侧栏公众号行不应设置抓手光标，且文本标签应使用原生 tk.Label 避免 macOS 深色模式 Canvas 灰块
                 for widgets in app._account_row_widgets.values():
@@ -812,6 +882,14 @@ class BatchAccountUITests(unittest.TestCase):
                             self.assertEqual(app._nav_widgets[other_key]['row'].cget('fg_color'), desktop_ui.SIDE)
                             self.assertEqual(app._nav_widgets[other_key]['title_lbl'].cget('bg'), desktop_ui.SIDE)
                 app._set_hovered_nav(None)
+
+                app.store.merge('MzC==', [{'url': URL, 'title': '新文章'}])
+                app._render_rows()
+                self.assertEqual(app.download_btn.cget('state'), 'normal')
+                with patch.object(app, 'enqueue_items') as enqueue:
+                    app.download_btn._dropdown_menu.invoke(1)
+                    self.assertEqual(enqueue.call_args.kwargs, {'content_kind': 'picture'})
+                    self.assertEqual(app.download_btn.get(), '下载')
 
                 # 下载状态变化时保留其他任务的控件，避免重新绘制整个下载中心。
                 items = app.store.add_urls([

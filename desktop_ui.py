@@ -95,6 +95,12 @@ FORMAT_SHORT_NAMES = {
     '留言Excel': '留言Excel',
 }
 
+LIBRARY_DOWNLOAD_OPTIONS = {
+    '下载文章': 'article',
+    '下载贴图': 'picture',
+    '下载全部': None,
+}
+
 
 def default_data_dir() -> Path:
     """按操作系统返回本机应用数据目录。"""
@@ -221,6 +227,7 @@ class DesktopApp:
         self.view = 'library'
         self._active_view: Optional[str] = None
         self.selected_ids: set[str] = set()
+        self.download_preparing = False
         self.status_filter = 'all'
         self.page = 1
         self.page_size = 12
@@ -874,17 +881,26 @@ class DesktopApp:
         self.read_btn = self.button(toolbar, '读取文章', self.read_articles, width=108, height=36, icon_name='refresh', icon_size=14)
         self.read_btn.pack(side='left', padx=(0, 10))
         self.pause_scan_btn = self.button(toolbar, '暂停', self.pause_scan, width=76, height=36, icon_name='pause', icon_size=13)
-        # 智能二态主按钮：未勾选文章时为“下载全部”，勾选后自动切换为“下载选中 (N)”
-        self.download_btn = self.button(
+        self.download_btn = ctk.CTkOptionMenu(
             toolbar,
-            '下载全部',
-            self._handle_primary_download,
-            soft=True,
-            width=116,
+            values=list(LIBRARY_DOWNLOAD_OPTIONS),
+            command=self.download_articles,
+            width=112,
             height=36,
-            icon_name='download',
-            icon_size=14,
+            corner_radius=8,
+            bg_color=BG,
+            fg_color=GREEN_SOFT,
+            text_color=GREEN,
+            text_color_disabled=MUTED,
+            button_color=GREEN_SOFT,
+            button_hover_color='#D8ECD6',
+            dropdown_fg_color=WHITE,
+            dropdown_hover_color=SURFACE_HOVER,
+            dropdown_text_color=INK,
+            font=(FONT, 13),
+            dynamic_resizing=False,
         )
+        self.download_btn.set(self._download_menu_label())
         self.download_btn.pack(side='left')
 
         self.dates = self._box(parent)
@@ -1110,9 +1126,10 @@ class DesktopApp:
                 image=self.icons.get('sliders', GREEN if active else MUTED, 13),
             )
 
-    def _handle_primary_download(self) -> None:
-        """工具栏智能下载按钮：有勾选时下载选中文章，未勾选时下载全部筛选结果。"""
-        self.download_articles(all_items=not bool(self.selected_ids))
+    def _download_menu_label(self) -> str:
+        if self.download_preparing:
+            return '准备下载…'
+        return f'下载选中 ({len(self.selected_ids)})' if self.selected_ids else '下载'
 
     def _close_extras_popover(self) -> None:
         if self.extras_popover is not None:
@@ -2546,32 +2563,17 @@ class DesktopApp:
             self.pause_scan_btn.pack_forget()
 
         sel_count = len(self.selected_ids)
-        if sel_count > 0:
-            self.download_btn.configure(
-                text=f' 下载选中 ({sel_count})',
-                image=self.icons.get('download', '#FFFFFF', 14),
-                width=128 if sel_count < 10 else 136,
-                fg_color=GREEN,
-                hover_color=GREEN_HOVER,
-                text_color='white',
-                border_width=0,
-                font=(FONT, 13, 'bold'),
-                state='normal',
-            )
-        else:
-            has_items = bool(items)
-            self.download_btn.configure(
-                text=' 下载全部',
-                image=self.icons.get('download', GREEN if has_items else MUTED, 14),
-                width=112,
-                fg_color=GREEN_SOFT if has_items else SURFACE_SUBTLE,
-                hover_color='#D8ECD6',
-                text_color=GREEN if has_items else MUTED,
-                border_width=1,
-                border_color=GREEN_BORDER if has_items else LINE,
-                font=(FONT, 13, 'normal'),
-                state='normal' if has_items else 'disabled',
-            )
+        can_download = bool(sel_count or items) and not (self.closing or self.download_preparing)
+        menu_bg = (GREEN if sel_count else GREEN_SOFT) if can_download else SURFACE_SUBTLE
+        self.download_btn.set(self._download_menu_label())
+        self.download_btn.configure(
+            width=136 if sel_count else 112,
+            fg_color=menu_bg,
+            button_color=menu_bg,
+            button_hover_color=GREEN_HOVER if sel_count else '#D8ECD6',
+            text_color=WHITE if sel_count else GREEN,
+            state='normal' if can_download else 'disabled',
+        )
 
         scale = float(ctk.ScalingTracker.get_widget_scaling(self.table) or 1.0)
         table_logical_w = int(self.table.winfo_width() / scale) if self.table.winfo_width() > 100 else 760
@@ -2854,24 +2856,29 @@ class DesktopApp:
                 selected.extend(['留言MD', '留言Excel'])
         return selected
 
-    def download_articles(self, all_items: bool = False) -> None:
+    def download_articles(self, option: str) -> None:
+        self.download_btn.set(self._download_menu_label())
+        if self.closing or self.download_preparing:
+            return
         biz = self.selected_biz
         selected_ids = set(self.selected_ids)
         query, status = self.search.get().strip().lower(), self.status_filter
 
         def load_items() -> list[dict[str, Any]]:
             items = self.store.articles(biz) if biz else []
-            if all_items:
-                return self._filter_articles(items, query, status)
-            return [item for item in items if item['id'] in selected_ids]
+            if selected_ids:
+                return [item for item in items if item['id'] in selected_ids]
+            return self._filter_articles(items, query, status)
 
-        self.enqueue_items(load_items)
+        self.enqueue_items(load_items, content_kind=LIBRARY_DOWNLOAD_OPTIONS[option])
 
     def enqueue_items(
         self,
         load_items: Callable[[], list[dict[str, Any]]],
         formats: Optional[list[str]] = None,
         include_stats: Optional[bool] = None,
+        *,
+        content_kind: Optional[str] = None,
     ) -> None:
         if self.closing:
             return
@@ -2879,23 +2886,41 @@ class DesktopApp:
         use_stats = bool(self.include_stats_var.get()) if include_stats is None else bool(include_stats)
         output = self.exports.output_dir
         source_view = self.view
+        if content_kind:
+            self.download_preparing = True
+            self.download_btn.set(self._download_menu_label())
+            self.download_btn.configure(state='disabled')
 
-        def submit() -> Optional[tuple[int, int]]:
-            items = load_items()
-            if not items:
-                return None
-            return self.exports.enqueue(items, use_formats, include_stats=use_stats, output_dir=output)
+        def submit() -> tuple[Optional[tuple[int, int]], int]:
+            try:
+                items = load_items()
+                unidentified = 0
+                if content_kind and items:
+                    if any(not item.get('content_kind') for item in items):
+                        self.post(lambda: self.toast.show('正在识别文章和贴图…', kind='info'))
+                    items, unidentified = self.exports.filter_by_content_kind(items, content_kind)
+                result = None
+                if items and not self.closing:
+                    result = self.exports.enqueue(items, use_formats, include_stats=use_stats, output_dir=output)
+                return result, unidentified
+            finally:
+                if content_kind:
+                    self.post(self._finish_download_preparation)
 
-        def on_done(result: Optional[tuple[int, int]]) -> None:
+        def on_done(outcome: tuple[Optional[tuple[int, int]], int]) -> None:
             if self.closing:
                 return
+            result, unidentified = outcome
+            detail = f'，{unidentified} 篇类型暂无法识别，可稍后重试' if unidentified else ''
             if result is None:
-                self.toast.show('请先选择要下载的文章', kind='info')
+                content_label = '普通文章' if content_kind == 'article' else '贴图'
+                message = f'当前范围内未找到可下载的{content_label}' if content_kind else '请先选择要下载的文章'
+                self.toast.show(message + detail, kind='info')
                 return
             added, skipped = result
-            self.log(f'已加入 {added} 篇，跳过已保存或正在处理的 {skipped} 篇。')
+            self.log(f'已加入 {added} 篇，跳过已保存或正在处理的 {skipped} 篇{detail}。')
             self.toast.show(
-                f'已加入 {added} 篇到下载中心' + (f'（跳过 {skipped} 篇）' if skipped else ''),
+                f'已加入 {added} 篇到下载中心' + (f'（跳过 {skipped} 篇）' if skipped else '') + detail,
                 kind='success' if added else 'info',
             )
             self._update_downloads_badge()
@@ -2903,6 +2928,11 @@ class DesktopApp:
                 self.show_view('downloads')
 
         self.run(submit, on_done)
+
+    def _finish_download_preparation(self) -> None:
+        self.download_preparing = False
+        if not self.closing:
+            self.changed()
 
     def download_links(self, images_only: bool = False) -> None:
         raw = self.link_text.get('1.0', 'end')

@@ -2174,7 +2174,7 @@ type Article struct {
 	CoverURL       string `json:"cover_url"`
 	IsPaid         int    `json:"is_paid"`
 	IsPaySubscribe int    `json:"is_pay_subscribe"`
-	ItemShowType   int    `json:"item_show_type"`
+	ItemShowType   *int   `json:"item_show_type,omitempty"`
 	Mid            string `json:"mid"`
 	PublishTime    int64  `json:"publish_time"`
 	Title          string `json:"title"`

@@ -58,6 +58,7 @@ class ExportTests(unittest.TestCase):
                 self.assertIn('第二段：强调文字。', text)
                 self.assertIn('背景图文字', text)
                 self.assertEqual(len(article['image_items']), 1)
+                self.assertEqual(article['content_kind'], 'article')
 
     def test_short_text_dom_is_preserved_when_picture_payload_exists(self):
         source = '<div id="js_text_content">完整短正文</div><script>window.cgiDataNew = ' + json.dumps({'picture_page_info_list': [{'cdn_url': IMAGE_URL}]}) + ';</script>'

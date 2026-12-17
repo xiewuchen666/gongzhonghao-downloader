@@ -72,6 +72,15 @@ class DownloadError(Exception):
     pass
 
 
+def content_kind_from_show_type(value):
+    show_type = str(value).strip()
+    if show_type == '8':
+        return 'picture'
+    if re.fullmatch(r'[0-9]+', show_type):
+        return 'article'
+    return None
+
+
 def extract_article_urls(raw_text: str) -> list:
     urls = []
     seen = set()
@@ -301,6 +310,14 @@ class WechatDownloader:
     def parse_article(self, article_url: str, html_text: str) -> dict:
         soup = BeautifulSoup(html_text, "html.parser")
         data = server_page_data(html_text)
+        show_kinds = [
+            content_kind_from_show_type(data.get(key))
+            for key in ('item_show_type', 'real_item_show_type')
+        ]
+        if 'picture' in show_kinds:
+            content_kind = 'picture'
+        else:
+            content_kind = next((kind for kind in show_kinds if kind), None)
         root = soup.select_one("#js_content") or soup.select_one(".rich_media_content")
         if root is None:
             root = soup.select_one("#js_text_content, #js_text_desc, .share_media_text")
@@ -331,20 +348,20 @@ class WechatDownloader:
                 continue
             if isinstance(picture_data, dict):
                 break
+        has_legacy_picture_list = isinstance(picture_data, dict) and bool(picture_data.get("list"))
         if not picture_data and data.get("picture_page_info_list"):
-            item_show_type = str(data.get("item_show_type") if data.get("item_show_type") is not None else "")
-            real_show_type = str(data.get("real_item_show_type") if data.get("real_item_show_type") is not None else "")
-            is_picture_post = item_show_type == "8" or real_show_type == "8"
             caption_text = ""
             if text_info.get("content"):
                 caption_text = _clean_picture_caption(text_info["content"], unescape_first=True)
             elif data.get("content_noencode"):
                 caption_text = _clean_picture_caption(data["content_noencode"], unescape_first=False)
-            elif is_picture_post and not data.get("desc_empty") and data.get("desc"):
+            elif content_kind == 'picture' and not data.get("desc_empty") and data.get("desc"):
                 caption_text = _clean_picture_caption(data["desc"], unescape_first=True)
             picture_data = {"list": data["picture_page_info_list"], "desc": caption_text}
         # Ordinary articles also carry picture_page_info_list. It is only a
         # fallback: replacing a real body here discards all article paragraphs.
+        if root is not None:
+            content_kind = content_kind or 'article'
         if root is None and isinstance(picture_data, dict) and picture_data.get("list"):
             caption = _clean_picture_caption(picture_data.get("desc", ""), unescape_first=False)
             if not caption:
@@ -354,6 +371,8 @@ class WechatDownloader:
                         caption = _clean_picture_caption(ast.literal_eval(desc_match.group(1)), unescape_first=True)
                     except (ValueError, SyntaxError):
                         pass
+            if has_legacy_picture_list or caption:
+                content_kind = content_kind or 'picture'
             markup = '<div id="js_content">' + _render_caption_html(caption)
             for picture in picture_data["list"]:
                 if not isinstance(picture, dict):
@@ -364,6 +383,7 @@ class WechatDownloader:
             markup += "</div>"
             root = BeautifulSoup(markup, "html.parser").div
         if root is None and text_info.get("content"):
+            content_kind = content_kind or 'article'
             text = html.unescape(str(text_info["content"]))
             markup = '<div id="js_content">' + html.escape(text).replace("\n", "<br>") + '</div>'
             root = BeautifulSoup(markup, "html.parser").div
@@ -514,6 +534,7 @@ class WechatDownloader:
 
         return {
             "title": title,
+            "content_kind": content_kind,
             "account_name": account_name,
             "publish_time": publish_time,
             "content_html": str(root),

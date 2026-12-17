@@ -35,11 +35,34 @@ func TestParseMsgListPageDoesNotAcceptMissingArticles(t *testing.T) {
 	}
 }
 
+func TestParseMsgListPagePreservesArticleAndPictureTypes(t *testing.T) {
+	page, err := parseMsgListPage(&officialaccount.OfficialMsgListResp{MsgCount: 1, MsgList: `{
+		"list":[{"app_msg_ext_info":{
+			"title":"文章", "content_url":"https://mp.weixin.qq.com/s/article", "item_show_type":0,
+			"multi_app_msg_item_list":[
+				{"title":"贴图", "content_url":"https://mp.weixin.qq.com/s/picture", "item_show_type":"8"},
+				{"title":"未知", "content_url":"https://mp.weixin.qq.com/s/unknown"}
+			]
+		}}]}`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Articles) != 3 {
+		t.Fatalf("unexpected articles: %+v", page.Articles)
+	}
+	article, picture, unknown := page.Articles[0], page.Articles[1], page.Articles[2]
+	if article.ItemShowType == nil || *article.ItemShowType != 0 || picture.ItemShowType == nil ||
+		*picture.ItemShowType != 8 || unknown.ItemShowType != nil {
+		t.Fatalf("unexpected article types: %+v", page.Articles)
+	}
+}
+
 func TestParseAuthorHistoryProducesArchivePage(t *testing.T) {
+	picture := 8
 	page, err := parseAuthorHistory(&officialaccount.ArticleHistoryResponse{
 		Pages: 2,
 		Articles: []officialaccount.Article{
-			{Mid: "1", Title: "第一篇", URL: "https://mp.weixin.qq.com/s?__biz=x&mid=1&idx=1&sn=a&key=secret", PublishTime: 1700000000},
+			{Mid: "1", Title: "第一篇", URL: "https://mp.weixin.qq.com/s?__biz=x&mid=1&idx=1&sn=a&key=secret", PublishTime: 1700000000, ItemShowType: &picture},
 			{Mid: "2", Title: "无效地址", URL: "https://example.com/article"},
 		},
 	})
@@ -51,6 +74,9 @@ func TestParseAuthorHistoryProducesArchivePage(t *testing.T) {
 	}
 	if strings.Contains(page.Articles[0].URL, "key=") {
 		t.Fatalf("credential leaked into stable URL: %s", page.Articles[0].URL)
+	}
+	if kind := page.Articles[0].ItemShowType; kind == nil || *kind != 8 {
+		t.Fatalf("picture type was lost: %+v", page.Articles[0])
 	}
 }
 

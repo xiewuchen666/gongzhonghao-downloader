@@ -16,11 +16,12 @@ import (
 )
 
 type Article struct {
-	ID        string `json:"id"`
-	Title     string `json:"title"`
-	URL       string `json:"url"`
-	Digest    string `json:"digest"`
-	Published int64  `json:"published"`
+	ID           string `json:"id"`
+	Title        string `json:"title"`
+	URL          string `json:"url"`
+	Digest       string `json:"digest"`
+	Published    int64  `json:"published"`
+	ItemShowType *int   `json:"item_show_type,omitempty"`
 }
 type Options struct {
 	Biz    string `json:"biz"`

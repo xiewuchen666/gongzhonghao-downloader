@@ -56,6 +56,7 @@ class PageDataTests(unittest.TestCase):
         self.addCleanup(client.session.close)
         article = client.parse_article(URL, source)
         self.assertEqual(len(article['image_items']), 1)
+        self.assertEqual(article['content_kind'], 'picture')
         self.assertIn('完整贴图说明', article['content_html'])
 
     def test_type8_picture_post_extracts_content_noencode_and_cleans_topic_links(self):
